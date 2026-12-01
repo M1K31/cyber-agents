@@ -160,7 +160,12 @@ async function apiPost(path, body) {
             var errBody = await resp.json();
             detail = errBody.detail || errBody.status || '';
         } catch (_) {}
-        throw new Error('POST ' + path + ': ' + resp.status + (detail ? ' (' + detail + ')' : ''));
+        var err = new Error('POST ' + path + ': ' + resp.status + (detail ? ' (' + detail + ')' : ''));
+        // The HTTP status, so callers can branch on it (e.g. a 401 step-up)
+        // without parsing the message — a path or resource id could itself
+        // contain the number.
+        err.status = resp.status;
+        throw err;
     }
     return resp.json();
 }
@@ -199,8 +204,9 @@ function renderThreats(threats) {
     threats.forEach(function(t) {
         var actionCells = [];
         if (t.status === 'open') {
-            actionCells.push(el('button', { className: 'btn btn-block', textContent: 'Block', onClick: function() { actionBlock(t.id); } }));
-            actionCells.push(el('button', { className: 'btn btn-resolve', textContent: 'Resolve', onClick: function() { actionResolve(t.id); } }));
+            var tIp = t.source_ip ? String(t.source_ip) : ('threat #' + t.id);
+            actionCells.push(el('button', { className: 'btn btn-block', textContent: 'Block', 'aria-label': 'Block ' + tIp, onClick: function() { actionBlock(t.id, t.source_ip); } }));
+            actionCells.push(el('button', { className: 'btn btn-resolve', textContent: 'Resolve', 'aria-label': 'Resolve threat from ' + tIp, onClick: function() { actionResolve(t.id, t.source_ip); } }));
         }
         var row = el('tr', null, [
             el('td', { textContent: String(t.source_ip || '') }),
@@ -229,7 +235,7 @@ function renderBlocked(blocked) {
             el('td', { textContent: String(b.router || '') }),
             el('td', { textContent: timeAgo(b.blocked_at), title: String(b.blocked_at || '') }),
             el('td', { textContent: String(b.blocked_by || '') }),
-            el('td', null, [el('button', { className: 'btn btn-unblock', textContent: 'Unblock', onClick: function() { actionUnblock(b.id); } })])
+            el('td', null, [el('button', { className: 'btn btn-unblock', textContent: 'Unblock', 'aria-label': 'Unblock ' + (b.ip ? String(b.ip) : ('block #' + b.id)), onClick: function() { actionUnblock(b.id, b.ip); } })])
         ]);
         tbody.appendChild(row);
     });
@@ -306,12 +312,19 @@ function renderApprovals(approvals) {
             summaryItems.push(el('dd', { textContent: String(a.reason) }));
         }
 
+        // A human-readable descriptor for the confirm dialog and button labels:
+        // the checkpoint plus the attacker IP when we have it.
+        var apLabelParts = [];
+        if (a.checkpoint) apLabelParts.push(String(a.checkpoint));
+        if (summary.ip) apLabelParts.push('IP ' + String(summary.ip));
+        var apLabel = apLabelParts.join(' — ') || ('approval #' + a.id);
+
         var item = el('div', { className: 'approval-item' }, [
             el('div', { className: 'approval-header' }, [
                 el('span', { className: 'approval-checkpoint', textContent: String(a.checkpoint || '') }),
                 el('div', { className: 'approval-actions' }, [
-                    el('button', { className: 'btn btn-approve', textContent: 'Proceed', onClick: function() { actionApprove(a.id); } }),
-                    el('button', { className: 'btn btn-deny', textContent: 'Stop', onClick: function() { actionDeny(a.id); } })
+                    el('button', { className: 'btn btn-approve', textContent: 'Proceed', 'aria-label': 'Proceed with ' + apLabel, onClick: function() { actionApprove(a.id, apLabel); } }),
+                    el('button', { className: 'btn btn-deny', textContent: 'Stop', 'aria-label': 'Stop ' + apLabel, onClick: function() { actionDeny(a.id, apLabel); } })
                 ])
             ]),
             el('dl', { className: 'approval-summary' }, summaryItems)
@@ -322,64 +335,148 @@ function renderApprovals(approvals) {
 
 // ── Actions ──
 
-async function actionBlock(id) {
-    try {
-        var result = await postWithTotp('/api/threats/' + id + '/block');
-        // A block that hits the approval gate returns 202 pending_approval
-        // (not an error, so apiPost does not throw). Report it as pending —
-        // the threat is NOT yet contained — rather than "blocked successfully".
-        if (result && result.status === 'pending_approval') {
-            showToast(
-                result.detail || 'Block requires operator approval; see Pending Approvals.',
-                'pending'
-            );
-        } else {
-            showToast('Threat blocked successfully');
+// Route every containment/decision action through the shared confirmation
+// dialog (confirm.js): it names the target, disables while the POST is in
+// flight (so a double-click can't fire two requests and waste the single-use
+// TOTP code), and shows failures inline for retry. If confirm.js did not load,
+// fall back to a native confirm() so a destructive action is never one-click.
+function uiConfirm(options) {
+    if (window.confirmAction) return window.confirmAction(options);
+    if (!window.confirm(options.body || 'Are you sure?')) return Promise.resolve(false);
+    var fn = options.onConfirm;
+    if (typeof fn !== 'function') return Promise.resolve(true);
+    return Promise.resolve().then(fn).then(function () {
+        return true;
+    }).catch(function (err) {
+        // Honour the same dismiss contract the dialog does, so a step-up 401
+        // still clears + refocuses the TOTP field in the native fallback.
+        if (err && err.dismiss) {
+            if (typeof err.afterDismiss === 'function') { try { err.afterDismiss(); } catch (e) {} }
+            return false;
         }
-        refreshAll();
+        showToast((options.confirmLabel || 'Action') + ' failed: ' + err.message, 'error');
+        return false;
+    });
+}
+
+// POST a containment action with the current TOTP. On a 401 (missing / wrong /
+// expired step-up code) an inline retry is useless: the modal makes the page's
+// TOTP field inert and postWithTotp would re-send the same single-use code. So
+// mark the failure `dismiss` — the dialog closes — and afterDismiss clears and
+// focuses the now-reachable field with guidance. Other failures throw normally
+// and stay retryable inside the dialog.
+async function postContainment(path, extra) {
+    try {
+        return await postWithTotp(path, extra);
     } catch (err) {
-        showToast('Block failed: ' + err.message, 'error');
+        if (err && err.status === 401) {
+            var e = new Error(err.message);
+            e.dismiss = true;
+            e.afterDismiss = function () {
+                var input = document.getElementById('totp-code');
+                if (input) { input.value = ''; input.focus(); }
+                showToast('Step-up required: enter a fresh 6-digit TOTP code above, then run the action again.', 'error');
+            };
+            throw e;
+        }
+        throw err;
     }
 }
 
-async function actionResolve(id) {
-    try {
-        await postWithTotp('/api/threats/' + id + '/resolve');
-        showToast('Threat resolved');
-        refreshAll();
-    } catch (err) {
-        showToast('Resolve failed: ' + err.message, 'error');
+async function actionBlock(id, sourceIp) {
+    var who = sourceIp ? String(sourceIp) : ('threat #' + id);
+    var result = null;
+    var ok = await uiConfirm({
+        title: 'Block this source?',
+        body: 'Block ' + who + '? The router will drop traffic from this address until you unblock it.',
+        confirmLabel: 'Block',
+        busyLabel: 'Blocking…',
+        danger: true,
+        onConfirm: async function () {
+            result = await postContainment('/api/threats/' + id + '/block');
+        }
+    });
+    if (!ok) return;
+    // A block that hits the approval gate returns 202 pending_approval
+    // (not an error, so apiPost does not throw). Report it as pending —
+    // the threat is NOT yet contained — rather than "blocked successfully".
+    if (result && result.status === 'pending_approval') {
+        showToast(
+            result.detail || 'Block requires operator approval; see Pending Approvals.',
+            'pending'
+        );
+    } else {
+        showToast('Threat blocked successfully');
     }
+    refreshAll();
 }
 
-async function actionUnblock(id) {
-    try {
-        await postWithTotp('/api/blocked/' + id + '/unblock');
-        showToast('IP unblocked');
-        refreshAll();
-    } catch (err) {
-        showToast('Unblock failed: ' + err.message, 'error');
-    }
+async function actionResolve(id, sourceIp) {
+    var who = sourceIp ? String(sourceIp) : ('threat #' + id);
+    var ok = await uiConfirm({
+        title: 'Resolve this threat?',
+        body: 'Mark the threat from ' + who + ' resolved? It will drop out of the open-threats view.',
+        confirmLabel: 'Resolve',
+        busyLabel: 'Resolving…',
+        danger: false,
+        onConfirm: async function () {
+            await postContainment('/api/threats/' + id + '/resolve');
+        }
+    });
+    if (!ok) return;
+    showToast('Threat resolved');
+    refreshAll();
 }
 
-async function actionApprove(id) {
-    try {
-        await postWithTotp('/api/approvals/' + id + '/approve');
-        showToast('Approval granted');
-        refreshAll();
-    } catch (err) {
-        showToast('Approve failed: ' + err.message, 'error');
-    }
+async function actionUnblock(id, ip) {
+    var who = ip ? String(ip) : ('block #' + id);
+    var ok = await uiConfirm({
+        title: 'Unblock this IP?',
+        body: 'Unblock ' + who + '? The router will allow traffic from this address again.',
+        confirmLabel: 'Unblock',
+        busyLabel: 'Unblocking…',
+        danger: true,
+        onConfirm: async function () {
+            await postContainment('/api/blocked/' + id + '/unblock');
+        }
+    });
+    if (!ok) return;
+    showToast('IP unblocked');
+    refreshAll();
 }
 
-async function actionDeny(id) {
-    try {
-        await postWithTotp('/api/approvals/' + id + '/deny');
-        showToast('Action denied');
-        refreshAll();
-    } catch (err) {
-        showToast('Deny failed: ' + err.message, 'error');
-    }
+async function actionApprove(id, label) {
+    var who = label || ('approval #' + id);
+    var ok = await uiConfirm({
+        title: 'Approve this action?',
+        body: 'Approve ' + who + '? The pending containment action will proceed.',
+        confirmLabel: 'Proceed',
+        busyLabel: 'Approving…',
+        danger: false,
+        onConfirm: async function () {
+            await postContainment('/api/approvals/' + id + '/approve');
+        }
+    });
+    if (!ok) return;
+    showToast('Approval granted');
+    refreshAll();
+}
+
+async function actionDeny(id, label) {
+    var who = label || ('approval #' + id);
+    var ok = await uiConfirm({
+        title: 'Deny this action?',
+        body: 'Deny ' + who + '? The pending action will be stopped and not carried out.',
+        confirmLabel: 'Stop',
+        busyLabel: 'Denying…',
+        danger: true,
+        onConfirm: async function () {
+            await postContainment('/api/approvals/' + id + '/deny');
+        }
+    });
+    if (!ok) return;
+    showToast('Action denied');
+    refreshAll();
 }
 
 // ── Policy Bar & Step-Up Controls ──
