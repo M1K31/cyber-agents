@@ -438,3 +438,85 @@ footer {
     font-size: 13px;
 }
 .notice-banner[hidden] { display: none; }
+
+/* ── Shared confirmation dialog (confirm.js) ── */
+/* Centred manually: some engines do not auto-centre a showModal() <dialog>. */
+.confirm-dialog {
+    position: fixed;
+    inset: 0;
+    margin: auto;
+    width: calc(100% - 32px);
+    max-width: 420px;
+    height: fit-content;
+    max-height: calc(100vh - 32px);
+    padding: 0;
+    border: 1px solid var(--border-color);
+    border-radius: 12px;
+    background: var(--bg-card);
+    color: var(--text-primary);
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
+}
+.confirm-dialog::backdrop {
+    background: rgba(5, 8, 14, 0.6);
+    backdrop-filter: blur(2px);
+}
+.confirm-dialog-card {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 20px;
+}
+.confirm-dialog-title {
+    font-family: var(--font-sans);
+    font-size: 1.05rem;
+    font-weight: 600;
+    color: var(--text-primary);
+    letter-spacing: -0.01em;
+}
+.confirm-dialog-body {
+    font-family: var(--font-sans);
+    font-size: 0.9rem;
+    line-height: 1.5;
+    color: var(--text-secondary);
+    white-space: pre-line;
+    overflow-wrap: anywhere;
+    max-height: 48vh;
+    overflow-y: auto;
+}
+.confirm-dialog-body[hidden] { display: none; }
+.confirm-dialog-error {
+    font-family: var(--font-sans);
+    font-size: 0.85rem;
+    line-height: 1.45;
+    color: var(--critical);
+    overflow-wrap: anywhere;
+}
+.confirm-dialog-error[hidden] { display: none; }
+.confirm-dialog-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 10px;
+    margin-top: 4px;
+}
+/* Dialog buttons are larger than the dense table buttons: a confirm is a
+   deliberate, pointer-and-keyboard target (HIG 44 pt). */
+.confirm-dialog .btn {
+    min-height: 44px;
+    padding: 0 16px;
+    font-size: 0.8rem;
+}
+.confirm-dialog-cancel {
+    background: var(--bg-card-alt);
+    color: var(--text-primary);
+    border: 1px solid var(--border-color);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .confirm-dialog[open] {
+        animation: confirmDialogIn 0.14s ease-out;
+    }
+}
+@keyframes confirmDialogIn {
+    from { transform: translateY(6px); opacity: 0; }
+    to { transform: translateY(0); opacity: 1; }
+}
