@@ -31,6 +31,12 @@
 // dialog stays open for retry or cancel. On success the dialog closes and
 // confirmAction() resolves true.
 //
+// If a thrown error carries `dismiss: true`, the dialog closes (resolving false)
+// instead of offering an inline retry, and an optional `afterDismiss` callback
+// runs once the dialog is closed — for a failure the operator must fix outside
+// the modal, such as re-entering a single-use step-up code in a page field that
+// is inert while the dialog is open.
+//
 // body is inserted as text, never HTML, so interpolated IPs, checkpoints and
 // summaries can never inject markup.
 (function () {
@@ -207,6 +213,18 @@
                     // while busy): there is nowhere to show the error or retry,
                     // so settle false rather than leave the caller hanging.
                     finishActive(false);
+                    return;
+                }
+                if (err && err.dismiss) {
+                    // The caller marked this failure as one that can't be fixed
+                    // inside the modal (e.g. a step-up code the operator must
+                    // re-enter in a page field that is inert while the dialog is
+                    // open). Close the dialog, then run the caller's follow-up —
+                    // which can now focus that field and show guidance — instead
+                    // of an inline retry that would just re-send the dead code.
+                    var after = (typeof err.afterDismiss === 'function') ? err.afterDismiss : null;
+                    finishActive(false);
+                    if (after) { try { after(); } catch (e) {} }
                     return;
                 }
                 // Keep the dialog open so the user can retry or cancel.

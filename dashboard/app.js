@@ -318,8 +318,8 @@ function renderApprovals(approvals) {
             el('div', { className: 'approval-header' }, [
                 el('span', { className: 'approval-checkpoint', textContent: String(a.checkpoint || '') }),
                 el('div', { className: 'approval-actions' }, [
-                    el('button', { className: 'btn btn-approve', textContent: 'Proceed', 'aria-label': 'Approve ' + apLabel, onClick: function() { actionApprove(a.id, apLabel); } }),
-                    el('button', { className: 'btn btn-deny', textContent: 'Stop', 'aria-label': 'Deny ' + apLabel, onClick: function() { actionDeny(a.id, apLabel); } })
+                    el('button', { className: 'btn btn-approve', textContent: 'Proceed', 'aria-label': 'Proceed with ' + apLabel, onClick: function() { actionApprove(a.id, apLabel); } }),
+                    el('button', { className: 'btn btn-deny', textContent: 'Stop', 'aria-label': 'Stop ' + apLabel, onClick: function() { actionDeny(a.id, apLabel); } })
                 ])
             ]),
             el('dl', { className: 'approval-summary' }, summaryItems)
@@ -348,6 +348,30 @@ function uiConfirm(options) {
     });
 }
 
+// POST a containment action with the current TOTP. On a 401 (missing / wrong /
+// expired step-up code) an inline retry is useless: the modal makes the page's
+// TOTP field inert and postWithTotp would re-send the same single-use code. So
+// mark the failure `dismiss` — the dialog closes — and afterDismiss clears and
+// focuses the now-reachable field with guidance. Other failures throw normally
+// and stay retryable inside the dialog.
+async function postContainment(path, extra) {
+    try {
+        return await postWithTotp(path, extra);
+    } catch (err) {
+        if (/(^|\D)401(\D|$)/.test(err.message || '')) {
+            var e = new Error(err.message);
+            e.dismiss = true;
+            e.afterDismiss = function () {
+                var input = document.getElementById('totp-code');
+                if (input) { input.value = ''; input.focus(); }
+                showToast('Step-up required: enter a fresh 6-digit TOTP code above, then run the action again.', 'error');
+            };
+            throw e;
+        }
+        throw err;
+    }
+}
+
 async function actionBlock(id, sourceIp) {
     var who = sourceIp ? String(sourceIp) : ('threat #' + id);
     var result = null;
@@ -358,7 +382,7 @@ async function actionBlock(id, sourceIp) {
         busyLabel: 'Blocking…',
         danger: true,
         onConfirm: async function () {
-            result = await postWithTotp('/api/threats/' + id + '/block');
+            result = await postContainment('/api/threats/' + id + '/block');
         }
     });
     if (!ok) return;
@@ -385,7 +409,7 @@ async function actionResolve(id, sourceIp) {
         busyLabel: 'Resolving…',
         danger: false,
         onConfirm: async function () {
-            await postWithTotp('/api/threats/' + id + '/resolve');
+            await postContainment('/api/threats/' + id + '/resolve');
         }
     });
     if (!ok) return;
@@ -402,7 +426,7 @@ async function actionUnblock(id, ip) {
         busyLabel: 'Unblocking…',
         danger: true,
         onConfirm: async function () {
-            await postWithTotp('/api/blocked/' + id + '/unblock');
+            await postContainment('/api/blocked/' + id + '/unblock');
         }
     });
     if (!ok) return;
@@ -419,7 +443,7 @@ async function actionApprove(id, label) {
         busyLabel: 'Approving…',
         danger: false,
         onConfirm: async function () {
-            await postWithTotp('/api/approvals/' + id + '/approve');
+            await postContainment('/api/approvals/' + id + '/approve');
         }
     });
     if (!ok) return;
@@ -436,7 +460,7 @@ async function actionDeny(id, label) {
         busyLabel: 'Denying…',
         danger: true,
         onConfirm: async function () {
-            await postWithTotp('/api/approvals/' + id + '/deny');
+            await postContainment('/api/approvals/' + id + '/deny');
         }
     });
     if (!ok) return;
