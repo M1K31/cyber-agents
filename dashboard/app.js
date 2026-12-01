@@ -160,7 +160,12 @@ async function apiPost(path, body) {
             var errBody = await resp.json();
             detail = errBody.detail || errBody.status || '';
         } catch (_) {}
-        throw new Error('POST ' + path + ': ' + resp.status + (detail ? ' (' + detail + ')' : ''));
+        var err = new Error('POST ' + path + ': ' + resp.status + (detail ? ' (' + detail + ')' : ''));
+        // The HTTP status, so callers can branch on it (e.g. a 401 step-up)
+        // without parsing the message — a path or resource id could itself
+        // contain the number.
+        err.status = resp.status;
+        throw err;
     }
     return resp.json();
 }
@@ -343,6 +348,12 @@ function uiConfirm(options) {
     return Promise.resolve().then(fn).then(function () {
         return true;
     }).catch(function (err) {
+        // Honour the same dismiss contract the dialog does, so a step-up 401
+        // still clears + refocuses the TOTP field in the native fallback.
+        if (err && err.dismiss) {
+            if (typeof err.afterDismiss === 'function') { try { err.afterDismiss(); } catch (e) {} }
+            return false;
+        }
         showToast((options.confirmLabel || 'Action') + ' failed: ' + err.message, 'error');
         return false;
     });
@@ -358,7 +369,7 @@ async function postContainment(path, extra) {
     try {
         return await postWithTotp(path, extra);
     } catch (err) {
-        if (/(^|\D)401(\D|$)/.test(err.message || '')) {
+        if (err && err.status === 401) {
             var e = new Error(err.message);
             e.dismiss = true;
             e.afterDismiss = function () {
