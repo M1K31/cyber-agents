@@ -1116,15 +1116,15 @@ async def run_daemon():
     app = create_api(db, pipeline)
     runner = web.AppRunner(app)
     await runner.setup()
+    await web.TCPSite(runner, api_host, api_port).start()
     # Loopback stays available with any address: local tools use it, and so does
-    # the check that only one daemon runs per machine.
-    api_hosts = [api_host]
-    if api_host not in ("127.0.0.1", "0.0.0.0", "localhost"):
-        api_hosts.insert(0, "127.0.0.1")
-    for host in api_hosts:
-        await web.TCPSite(runner, host, api_port).start()
-    logger.info("HTTP API listening on %s port %d", " and ".join(api_hosts), api_port)
-    if api_host not in ("127.0.0.1", "::1", "localhost"):
+    # the check that only one daemon runs per machine. Look at what was bound, as
+    # a host name or a short form such as 127.1 can already mean loopback.
+    if not {"127.0.0.1", "0.0.0.0"} & {address[0] for address in runner.addresses}:
+        await web.TCPSite(runner, "127.0.0.1", api_port).start()
+    bound = [address[0] for address in runner.addresses]
+    logger.info("HTTP API listening on %s port %d", " and ".join(bound), api_port)
+    if not all(ipaddress.ip_address(host.split("%")[0]).is_loopback for host in bound):
         logger.warning(
             "The HTTP API is reachable from the network, and its read-only pages "
             "(threats, blocked addresses, profiles) need no sign-in. Use it on a trusted network only."

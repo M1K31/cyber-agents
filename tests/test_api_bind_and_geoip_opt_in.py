@@ -113,7 +113,13 @@ def test_api_host_resolution(monkeypatch, env, config, expected):
 def test_a_single_address_keeps_loopback_working(run_until_ready):
     """Local tools and the second-daemon check both rely on 127.0.0.1."""
     seen = run_until_ready(api_host="::1")
-    assert [address[0] for address in seen["addresses"]] == ["127.0.0.1", "::1"]
+    assert sorted(address[0] for address in seen["addresses"]) == ["127.0.0.1", "::1"]
+
+
+def test_another_spelling_of_loopback_is_not_bound_twice(run_until_ready):
+    """A second listener on the same address and port would stop the daemon."""
+    seen = run_until_ready(api_host="127.1")
+    assert [address[0] for address in seen["addresses"]] == ["127.0.0.1"]
 
 
 # ── GeoIP ───────────────────────────────────────────────────────────
