@@ -44,7 +44,7 @@ Apply detection rules:
 For each threat IP:
 1. Run WHOIS: `whois <IP>` — extract org, netblock, country, abuse contact
 2. Run reverse DNS: `dig -x <IP> +short`
-3. Run GeoIP: `curl -s "http://ip-api.com/json/<IP>"`
+3. GeoIP, only if the operator asks for it: `curl -s "http://ip-api.com/json/<IP>"`. It sends the IP to a third party over unencrypted HTTP, so say so and skip it otherwise
 4. Check /24 subnet for related attackers in database
 5. Compile profile summary
 

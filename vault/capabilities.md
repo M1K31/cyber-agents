@@ -79,10 +79,10 @@
 |---------|-------|--------|
 | `/scan` | IP, CIDR, hostname + profile flag | Host matrix, open ports, service versions, CVE matches, next-step tool recommendations |
 | `/hunt` | Logs, PCAPs, Sysmon, DNS, auth data + hypothesis | Findings table with ATT&CK mapping, IOC list, auto-generated Sigma/YARA/Snort rules |
-| `/analyze` | IP, log snippet, CVE ID, or threat description + `--type` + `--depth` | Structured analysis with severity, ATT&CK mapping, recommended actions — full depth adds WHOIS/rDNS/GeoIP and Ollama LLM analysis |
+| `/analyze` | IP, log snippet, CVE ID, or threat description + `--type` + `--depth` | Structured analysis with severity, ATT&CK mapping, recommended actions — full depth adds WHOIS/rDNS (GeoIP on request) and Ollama LLM analysis |
 | `/block` | IP address + optional `--router` + `--unblock` flag | Applies or removes iptables rules via SSH, records action in AegisSIEM database |
 | `/status` | Optional filter flags (`--threats`, `--blocked`, `--honeypot`, `--profiles`, `--all`) | Live security posture dashboard: active threats, blocked IPs, honeypot events, attacker profiles |
-| `/triage` | IP address + optional `--playbook` (incident_triage, log_analysis, security_scan) | Multi-step enriched triage report: event history, WHOIS/GeoIP, LLM risk assessment, recommended response |
+| `/triage` | IP address + optional `--playbook` (incident_triage, log_analysis, security_scan) | Multi-step enriched triage report: event history, WHOIS (GeoIP on request), LLM risk assessment, recommended response |
 
 ---
 

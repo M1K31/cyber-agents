@@ -197,7 +197,7 @@ echo '{"tool_name":"Bash","tool_input":{"command":"ls"}}' \
 ```
 
 **Quick depth:** Checks local threat data, AegisSIEM database, and log patterns.
-**Full depth:** Adds WHOIS, rDNS, GeoIP, and Ollama `qwen2.5-coder` LLM analysis.
+**Full depth:** Adds WHOIS, rDNS (GeoIP on request), and Ollama `qwen2.5-coder` LLM analysis.
 
 ---
 
@@ -260,7 +260,7 @@ echo '{"tool_name":"Bash","tool_input":{"command":"ls"}}' \
 
 **Incident triage playbook steps:**
 1. Collect all events for the IP from the database
-2. WHOIS, rDNS, GeoIP enrichment
+2. WHOIS and rDNS enrichment (GeoIP on request)
 3. LLM risk assessment via Ollama
 4. Cross-reference against IOC databases
 5. Generate recommended response action with confidence score

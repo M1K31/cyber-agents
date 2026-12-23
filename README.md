@@ -133,7 +133,8 @@ Use the red-team-lead agent to plan a penetration test for the 10.0.0.0/8 intern
 > **Installing and running the daemon:** unlike the Claude Code agent/skill
 > configurations, the daemon **is** executable Python. See [`usage.md`](usage.md)
 > for setup (`scripts/install-local.sh`), configuration (`~/.aegissiem-daemon/config.yml`),
-> and how to start it (it serves its dashboard on port 8088).
+> and how to start it (it serves its dashboard on port 8088, to this computer only
+> unless you [enable network access](usage.md#network-access-to-the-dashboard-and-api)).
 
 ---
 

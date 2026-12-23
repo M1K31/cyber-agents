@@ -17,7 +17,7 @@ Execute a multi-step triage workflow combining log analysis, recon, and LLM asse
 
 ### incident_triage (default)
 1. **Collect**: Gather all threat events for the IP from database
-2. **Profile**: Run WHOIS, rDNS, GeoIP enrichment
+2. **Profile**: Run WHOIS and rDNS enrichment (GeoIP only if the operator asks for it)
 3. **Analyze**: Query Ollama qwen2.5-coder for threat assessment
 4. **Correlate**: Check for related IPs in same /24 subnet
 5. **Recommend**: Suggest response actions (block, monitor, investigate)

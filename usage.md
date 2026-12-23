@@ -24,10 +24,51 @@ The `cyber-agents` runtime includes both interactive Claude Code agent workflows
 
 # Environment overrides:
 AEGISSIEM_PORT=8088 \
+AEGISSIEM_API_HOST=127.0.0.1 \
 OLLAMA_URL="http://127.0.0.1:11434" \
 AI_MODEL="security_analysis:heretic-llama3.1-8b-q4" \
 ~/.local/share/cyber-harness/venv/bin/python -m daemon.aegissiem_daemon
 ```
+
+### Network Access to the Dashboard and API
+
+The dashboard and HTTP API accept connections only from the same computer (`127.0.0.1`) by default. Many read-only pages, such as threats, blocked addresses and attacker profiles, need no sign-in, so open them to a network only if you trust everyone on it.
+
+To reach them from other devices, use one of these and restart the daemon:
+
+| Setting | Where | Effect |
+|---------|-------|--------|
+| `AEGISSIEM_API_HOST=0.0.0.0` | Environment | Listen on all interfaces |
+| `api_host: "0.0.0.0"` | `~/.aegissiem-daemon/config.yml` | Listen on all interfaces |
+| `ECOSYSTEM_MODE=lan` | Environment | Listen on all interfaces, like the other ecosystem services |
+
+If more than one is set, the first in this table wins. For example, `api_host: "127.0.0.1"` keeps this daemon private even when `ECOSYSTEM_MODE=lan`. The background service installed with `--plist` does not read your shell's environment, so use `config.yml` for it.
+
+You can also give the address of a single interface. The daemon is then reachable only at that address, and `http://127.0.0.1:8088` stops working, including for local tools that use it.
+
+The UDP syslog listener and the honeypots are not affected: routers and scanners must be able to reach them, so they always listen on all interfaces.
+
+### Syslog Input
+
+Set in `~/.aegissiem-daemon/config.yml`:
+
+```yaml
+syslog_mode: file                # "file" (default) or "udp"
+syslog_path: /var/log/syslog     # file mode: the log to follow
+syslog_udp_port: 514             # udp mode: the port your router sends to
+```
+
+In file mode the daemon reads lines added after it starts, and keeps following the log when it is rotated or truncated.
+
+### GeoIP Lookups (Optional)
+
+By default, attacker profiles are filled in from WHOIS and reverse DNS. To add city and network (ASN) details from ip-api.com, turn on GeoIP lookups and restart the daemon:
+
+```yaml
+geoip_lookup: true
+```
+
+Or set `AEGISSIEM_GEOIP_LOOKUP=1` in the environment, which takes priority over the file. Each attacking public IP address is then sent to ip-api.com over unencrypted HTTP, because its free tier has no HTTPS. See section 3 of [`PRIVACY.md`](PRIVACY.md).
 
 ### Stopping the Service
 ```bash
