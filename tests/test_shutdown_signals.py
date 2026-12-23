@@ -26,13 +26,16 @@ def _restore_signal_handlers():
 
 @pytest.fixture
 def run_and_signal(eco_env, monkeypatch):
-    """Run the whole daemon, send it ``sig`` once it is up, and report the outcome.
+    """Run the whole daemon, send it ``sig`` once its API is up, and report the outcome.
+
+    With ``hub_connects=False`` the hub connection never completes, so the signal
+    arrives while the daemon is still waiting for it.
 
     The signal is raised on another thread, so it does not wake the event loop.
     That is how a console Ctrl+C behaves on Windows.
     """
 
-    def run(sig, *, windows: bool) -> dict:
+    def run(sig, *, windows: bool, hub_connects: bool = True) -> dict:
         seen = {"hub_stopped": False}
         finished = threading.Event()
 
@@ -41,9 +44,14 @@ def run_and_signal(eco_env, monkeypatch):
                 super().__init__(*args, **kwargs)
                 seen["db"] = self
 
-        def send(before):
+        class Runner(daemon_mod.web.AppRunner):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                seen["runner"] = self
+
+        def send():
             deadline = time.monotonic() + 5
-            while signal.getsignal(sig) == before:
+            while signal.getsignal(sig) == seen["handler_before"]:
                 # Without a handler, raising the signal would end the test run.
                 if finished.wait(0.01) or time.monotonic() > deadline:
                     return
@@ -53,8 +61,11 @@ def run_and_signal(eco_env, monkeypatch):
             signal.raise_signal(sig)
 
         async def hub_started(api_port):
-            seen["sender"] = threading.Thread(target=send, args=(signal.getsignal(sig),))
+            assert seen["runner"].addresses
+            seen["sender"] = threading.Thread(target=send)
             seen["sender"].start()
+            if not hub_connects:
+                await asyncio.Event().wait()
 
         async def hub_stopped():
             seen["hub_stopped"] = True
@@ -65,6 +76,7 @@ def run_and_signal(eco_env, monkeypatch):
         monkeypatch.setattr(daemon_mod, "load_config", lambda: settings)
         monkeypatch.setattr(daemon_mod, "write_threat_json", lambda *a, **k: None)
         monkeypatch.setattr(daemon_mod, "Database", Database)
+        monkeypatch.setattr(daemon_mod.web, "AppRunner", Runner)
         monkeypatch.setattr(ecosystem_bridge, "start_daemon_hub", hub_started)
         monkeypatch.setattr(ecosystem_bridge, "stop_daemon_hub", hub_stopped)
 
@@ -74,9 +86,12 @@ def run_and_signal(eco_env, monkeypatch):
                     raise NotImplementedError
 
                 monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", unavailable)
-            await asyncio.wait_for(daemon_mod.run_daemon(), timeout=8)
+            seen["handler_before"] = signal.getsignal(sig)
+            await asyncio.wait_for(daemon_mod.run_daemon(), timeout=5)
             seen["stopped"] = time.monotonic()
             finished.set()
+            await asyncio.sleep(0.05)  # let cancelled tasks finish
+            seen["tasks_left"] = asyncio.all_tasks() - {asyncio.current_task()}
 
         try:
             asyncio.run(go())
@@ -90,6 +105,8 @@ def run_and_signal(eco_env, monkeypatch):
 
 def _assert_clean_and_prompt(seen):
     assert seen["hub_stopped"]
+    assert seen["runner"].addresses == []
+    assert seen["tasks_left"] == set()
     with pytest.raises(sqlite3.ProgrammingError, match="closed"):
         seen["db"].conn.execute("SELECT 1")
     assert seen["stopped"] - seen["sent"] < 3
@@ -107,3 +124,55 @@ def test_clean_shutdown_without_loop_signal_support(run_and_signal, monkeypatch,
 @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
 def test_clean_shutdown_with_loop_signal_support(run_and_signal, sig):
     _assert_clean_and_prompt(run_and_signal(sig, windows=False))
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+@pytest.mark.parametrize(
+    "windows",
+    [
+        True,
+        pytest.param(
+            False,
+            marks=pytest.mark.skipif(sys.platform == "win32", reason="asyncio cannot catch signals on Windows"),
+        ),
+    ],
+)
+def test_clean_shutdown_while_the_hub_is_still_connecting(run_and_signal, sig, windows):
+    _assert_clean_and_prompt(run_and_signal(sig, windows=windows, hub_connects=False))
+
+
+def test_an_interrupted_hub_start_leaves_nothing_running(monkeypatch):
+    """Including a hub process this daemon had launched but not yet seen healthy."""
+    ecosystem_bridge._ensure_ecosystem_paths()
+    import ecosystem_hub
+
+    calls = []
+
+    class Hub:
+        def __init__(self, **kwargs):
+            pass
+
+        async def start(self):
+            calls.append("start")
+            await asyncio.Event().wait()
+
+        async def stop(self):
+            calls.append("stop")
+
+        def _terminate_sidecar(self):
+            calls.append("terminate_sidecar")
+
+    monkeypatch.setattr(ecosystem_hub, "HubRuntime", Hub)
+    monkeypatch.setattr(ecosystem_bridge, "_active_hub", None)
+
+    async def go():
+        task = asyncio.create_task(ecosystem_bridge.start_daemon_hub(0))
+        while not calls:
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(go())
+    assert calls == ["start", "stop", "terminate_sidecar"]
+    assert ecosystem_bridge._active_hub is None
