@@ -44,7 +44,7 @@ To reach them from other devices, use one of these and restart the daemon:
 
 If more than one is set, the first in this table wins. For example, `api_host: "127.0.0.1"` keeps this daemon private even when `ECOSYSTEM_MODE=lan`. The background service installed with `--plist` does not read your shell's environment, so use `config.yml` for it.
 
-You can also give the address of a single interface. The daemon is then reachable only at that address, and `http://127.0.0.1:8088` stops working, including for local tools that use it.
+You can also give the address of a single interface. The daemon then listens on that address and on `127.0.0.1`, so local tools keep working.
 
 The UDP syslog listener and the honeypots are not affected: routers and scanners must be able to reach them, so they always listen on all interfaces.
 
@@ -69,6 +69,8 @@ geoip_lookup: true
 ```
 
 Or set `AEGISSIEM_GEOIP_LOOKUP=1` in the environment, which takes priority over the file. Each attacking public IP address is then sent to ip-api.com over unencrypted HTTP, because its free tier has no HTTPS. See section 3 of [`PRIVACY.md`](PRIVACY.md).
+
+To turn lookups off, remove both settings or set `AEGISSIEM_GEOIP_LOOKUP=0`, then restart the daemon.
 
 ### Stopping the Service
 ```bash

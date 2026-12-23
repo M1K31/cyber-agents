@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import signal
 
-import httpx
 import pytest
 
 import daemon.aegissiem_daemon as daemon_mod
@@ -81,12 +80,12 @@ def run_until_ready(eco_env, monkeypatch):
 
 def test_api_listens_on_loopback_only_by_default(run_until_ready):
     seen = run_until_ready()
-    assert [host for host, _port in seen["addresses"]] == ["127.0.0.1"]
+    assert [address[0] for address in seen["addresses"]] == ["127.0.0.1"]
 
 
 def test_api_listens_on_all_interfaces_when_config_opts_in(run_until_ready):
     seen = run_until_ready(api_host="0.0.0.0")
-    assert [host for host, _port in seen["addresses"]] == ["0.0.0.0"]
+    assert [address[0] for address in seen["addresses"]] == ["0.0.0.0"]
 
 
 @pytest.mark.parametrize(
@@ -111,37 +110,10 @@ def test_api_host_resolution(monkeypatch, env, config, expected):
     assert daemon_mod.resolve_api_host(config) == expected
 
 
-@pytest.mark.parametrize(
-    ("host", "probed"),
-    [
-        ("127.0.0.1", ["127.0.0.1"]),
-        ("0.0.0.0", ["127.0.0.1"]),
-        ("192.168.1.5", ["127.0.0.1", "192.168.1.5"]),
-        ("::1", ["127.0.0.1", "[::1]"]),
-        ("::", ["127.0.0.1", "[::1]"]),
-    ],
-)
-def test_second_daemon_check_covers_the_configured_address(monkeypatch, host, probed):
-    urls = []
-
-    def fake_get(url, timeout):
-        urls.append(url)
-        raise httpx.ConnectError("nothing there")
-
-    monkeypatch.setattr(httpx, "get", fake_get)
-    daemon_mod._abort_if_already_serving(8088, host)
-    assert urls == [f"http://{h}:8088/api/status" for h in probed]
-
-
-def test_second_daemon_check_exits_when_the_configured_address_answers(monkeypatch):
-    def fake_get(url, timeout):
-        if "192.168.1.5" in url:
-            return httpx.Response(200)
-        raise httpx.ConnectError("nothing there")
-
-    monkeypatch.setattr(httpx, "get", fake_get)
-    with pytest.raises(SystemExit):
-        daemon_mod._abort_if_already_serving(8088, "192.168.1.5")
+def test_a_single_address_keeps_loopback_working(run_until_ready):
+    """Local tools and the second-daemon check both rely on 127.0.0.1."""
+    seen = run_until_ready(api_host="::1")
+    assert [address[0] for address in seen["addresses"]] == ["127.0.0.1", "::1"]
 
 
 # ── GeoIP ───────────────────────────────────────────────────────────

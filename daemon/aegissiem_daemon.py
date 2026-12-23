@@ -1001,7 +1001,7 @@ def create_api(db: Database, pipeline: ResponsePipeline, *, step_up_auth: Any = 
     return app
 
 
-def _abort_if_already_serving(port: int, host: str = "127.0.0.1") -> None:
+def _abort_if_already_serving(port: int) -> None:
     """Exactly one harness daemon per machine.
 
     launchd is the sole owner. `ecosystem start-all` and a manual run are both
@@ -1010,18 +1010,8 @@ def _abort_if_already_serving(port: int, host: str = "127.0.0.1") -> None:
     """
     import httpx
 
-    # Loopback always, plus the configured address when that is a different one.
-    hosts = ["127.0.0.1"]
-    if host in ("::", "::1"):
-        hosts.append("[::1]")
-    elif host not in ("0.0.0.0", "127.0.0.1", "localhost"):
-        hosts.append(f"[{host}]" if ":" in host else host)
-
-    for probe in hosts:
-        try:
-            r = httpx.get(f"http://{probe}:{port}/api/status", timeout=2)
-        except Exception:
-            continue  # Nothing healthy there.
+    try:
+        r = httpx.get(f"http://127.0.0.1:{port}/api/status", timeout=2)
         if r.status_code == 200:
             logger.error(
                 "A harness daemon is already serving on port %s — exiting. "
@@ -1029,6 +1019,10 @@ def _abort_if_already_serving(port: int, host: str = "127.0.0.1") -> None:
                 port,
             )
             raise SystemExit(0)
+    except SystemExit:
+        raise
+    except Exception:
+        pass  # Nothing healthy there: we are the owner.
 
 
 # ── Daily Summary ───────────────────────────────────────────────────
@@ -1118,13 +1112,18 @@ async def run_daemon():
         or config.get("api_port", 8088)
     )
     api_host = resolve_api_host(config)
-    _abort_if_already_serving(api_port, api_host)
+    _abort_if_already_serving(api_port)
     app = create_api(db, pipeline)
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, api_host, api_port)
-    await site.start()
-    logger.info("HTTP API listening on %s port %d", api_host, api_port)
+    # Loopback stays available with any address: local tools use it, and so does
+    # the check that only one daemon runs per machine.
+    api_hosts = [api_host]
+    if api_host not in ("127.0.0.1", "0.0.0.0", "localhost"):
+        api_hosts.insert(0, "127.0.0.1")
+    for host in api_hosts:
+        await web.TCPSite(runner, host, api_port).start()
+    logger.info("HTTP API listening on %s port %d", " and ".join(api_hosts), api_port)
     if api_host not in ("127.0.0.1", "::1", "localhost"):
         logger.warning(
             "The HTTP API is reachable from the network, and its read-only pages "
