@@ -24,7 +24,7 @@ import subprocess
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import yaml
 import aiohttp
@@ -979,6 +979,33 @@ async def daily_summary_loop(db: Database, pipeline: ResponsePipeline):
         await asyncio.sleep(86400)  # 24 hours
 
 
+# ── Shutdown Signals ────────────────────────────────────────────────
+
+def _catch_stop_signals(loop: asyncio.AbstractEventLoop, on_stop: Callable[[], None]) -> bool:
+    """Call ``on_stop`` on the event loop when the process is asked to stop.
+
+    Returns False where asyncio cannot catch signals itself (Windows). Plain
+    signal handlers are used there, and an idle loop may not notice one until it
+    next wakes, so the caller has to wake it regularly.
+    """
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, on_stop)
+        return True
+    except NotImplementedError:
+        pass
+
+    def _forward(signum, frame):
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(on_stop)
+
+    # SIGBREAK (Ctrl+Break, or the console closing) exists only on Windows.
+    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), _forward)
+    return False
+
+
 # ── Main Daemon ─────────────────────────────────────────────────────
 
 async def run_daemon():
@@ -1071,11 +1098,14 @@ async def run_daemon():
         logger.info("Shutdown signal received")
         stop_event.set()
 
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, _signal_handler)
+    loop_catches_signals = _catch_stop_signals(loop, _signal_handler)
 
     logger.info("AegisSIEM daemon running. Press Ctrl+C to stop.")
-    await stop_event.wait()
+    if loop_catches_signals:
+        await stop_event.wait()
+    else:
+        while not stop_event.is_set():
+            await asyncio.sleep(0.5)
 
     # Cleanup
     logger.info("Shutting down...")
