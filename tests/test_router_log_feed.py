@@ -277,6 +277,43 @@ def test_repeats_within_one_source_all_count(run):
     run(scenario)
 
 
+@pytest.mark.parametrize("direct_first", [True, False])
+def test_an_attack_seen_by_both_sources_raises_one_threat(run, direct_first):
+    async def scenario(w):
+        lines = [_line(s) for s in range(5)] + [_line(6).replace("fail", "success")]
+        if direct_first:
+            w.direct(*lines)
+        await w.feed(lines)
+        if not direct_first:
+            w.direct(*lines)
+        assert [t.threat_type for t in w.threats] == ["brute_force_burst", "brute_force_success"]
+        assert len(w.stored) == 6
+
+    run(scenario)
+
+
+def test_a_forged_copy_sent_first_does_not_hide_a_break_in(run):
+    """UDP is unsigned: anyone on the network can send a line before it really happens."""
+    async def scenario(w):
+        success = _line(9).replace("fail", "success")
+        w.direct(success)
+        await w.feed([_line(s) for s in range(3)] + [success])
+        assert [t.threat_type for t in w.threats] == ["brute_force_success"]
+
+    run(scenario)
+
+
+def test_a_forged_line_with_a_later_time_does_not_hide_an_attack(run):
+    async def scenario(w):
+        lines = [_line(s) for s in range(5)]
+        later = lines[0].replace("Mar  4", "Mar  9")  # makes the detector forget the lines before it
+        w.direct(*lines[:4], later, lines[4])
+        await w.feed(lines)
+        assert [t.threat_type for t in w.threats] == ["brute_force_burst"]
+
+    run(scenario)
+
+
 def test_old_lines_are_forgotten():
     now = [0.0]
     intake = RouterLogIntake("off", clock=lambda: now[0])

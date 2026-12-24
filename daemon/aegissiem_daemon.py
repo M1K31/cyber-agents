@@ -192,12 +192,16 @@ def _ingest_line(
         return
     event = parse_line(line)
     intake.record(source, readable=event is not None)
-    if event is None or not intake.is_new(event, source):
+    if event is None:
         return
     event.router = router or event.router
-    engine.db.insert_log_event(event)
-    for threat in engine.process_event(event):
-        asyncio.ensure_future(pipeline.handle_threat(threat))
+    is_new = intake.is_new(event, source)
+    if is_new:
+        engine.db.insert_log_event(event)
+    # A copy is still checked: the first one may have been forged to hide this one.
+    for threat in engine.process_event(event, source, is_new=is_new):
+        if intake.is_new(event, source, threat.threat_type):
+            asyncio.ensure_future(pipeline.handle_threat(threat))
 
 
 def _ingest_lines(

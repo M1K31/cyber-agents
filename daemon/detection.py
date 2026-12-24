@@ -256,24 +256,29 @@ class DetectionEngine:
 
     def __init__(self, db: Database):
         self.db = db
-        self.brute_force = BruteForceDetector()
-        self.deauth = DeauthDetector()
-        self.dns_rebind = DNSRebindDetector()
+        self._detectors: dict[str, tuple] = {}
 
-    def process_event(self, event: LogEvent) -> list[ThreatEvent]:
+    def process_event(self, event: LogEvent, source: str = "", *, is_new: bool = True) -> list[ThreatEvent]:
         """Process a log event through all detectors.
+
+        Each ``source`` of log lines has detectors of its own. Lines sent over UDP can
+        be forged, and must not change what is detected in lines from elsewhere.
+        ``is_new`` is False for another source's copy of a line that already counted
+        towards the attacker's profile.
 
         Returns list of generated threat events.
         """
         threats: list[ThreatEvent] = []
 
-        for detector in (self.brute_force, self.deauth, self.dns_rebind):
+        if source not in self._detectors:
+            self._detectors[source] = (BruteForceDetector(), DeauthDetector(), DNSRebindDetector())
+        for detector in self._detectors[source]:
             threat = detector.process(event)
             if threat:
                 threats.append(threat)
 
         # Update attacker profile for events with source IPs
-        if event.source_ip and event.event_type in (
+        if is_new and event.source_ip and event.event_type in (
             EventType.LOGIN_FAIL,
             EventType.CAPTCHA_ERROR,
             EventType.LOGIN_SUCCESS,

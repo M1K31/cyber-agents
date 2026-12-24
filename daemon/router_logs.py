@@ -90,8 +90,10 @@ class RouterLogIntake:
         self._last_received_at = datetime.now(timezone.utc)
         self._last_received_from = source
 
-    def is_new(self, event: LogEvent, source: str) -> bool:
+    def is_new(self, event: LogEvent, source: str, threat_type: str = "") -> bool:
         """False when ``event`` is another source's copy of a line already counted.
+
+        With a ``threat_type``, the same for the threat that the line revealed.
 
         Equal lines from one source are separate events, such as several login
         attempts in the same second. So a copy is new only if its source has now
@@ -101,7 +103,7 @@ class RouterLogIntake:
             return True  # AegisSIEM sends security events only
         now = self._clock()
         # Without the router's name, which only one of the copies may carry.
-        key = (event.timestamp, event.source, event.message)
+        key = (event.timestamp, event.source, event.message, threat_type)
         _, copies = self._lines.pop(key, (now, Counter()))
         already_counted = max(copies.values(), default=0)
         copies[source] += 1
