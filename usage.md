@@ -70,7 +70,7 @@ The dashboard shows above the **Threats** table when the last log line arrived a
 
 Five failed sign-ins to the router within an hour, or ten in total, raise a HIGH alert. A successful sign-in after three or more failures raises a CRITICAL one. One or two mistyped passwords raise nothing.
 
-- **Addresses on the internet** are blocked automatically: three hours after a HIGH alert, and at once after a CRITICAL one.
+- **Addresses on the internet** are blocked automatically: some time after a HIGH alert, and at once after a CRITICAL one. The delay after a HIGH alert is three hours where the clock shows UTC. It is longer east of that, and shorter to the west, where the block can follow at once.
 - **Devices on your home network** are never blocked automatically because of these alerts. The alert has the same severity and says so. You can still block the device yourself with **Block** in the **Threats** table.
 
 Home addresses are private, link-local and loopback ones, such as `192.168.x.x`, `10.x.x.x`, `fd..` and `fe80..`. A device at home that reaches the router with a public IPv6 address cannot be told apart from one on the internet, and is treated like one.

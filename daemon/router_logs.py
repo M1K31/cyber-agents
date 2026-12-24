@@ -139,15 +139,23 @@ class RouterLogIntake:
 
         ``event`` is the line that revealed ``threat``.
         """
-        attack = (threat.threat_type, event.source_ip or event.mac_address or event.message)
+        attack = self._attack_key(event, threat)
         allowed = SAME_ATTACK_SECONDS.get(threat.threat_type, 0)
         for known_attack, known, sources in self._threats:
             apart = abs((threat.timestamp - known.timestamp).total_seconds())
             if known_attack == attack and source not in sources and apart <= allowed:
                 sources.add(source)
                 return known
-        self._threats.append((attack, threat, {source}))
+        self.remember_report(event, threat, source)
         return None
+
+    def remember_report(self, event: LogEvent, threat: ThreatEvent, source: str) -> None:
+        """Remember an alert, so that another source's report of the same attack finds it."""
+        self._threats.append((self._attack_key(event, threat), threat, {source}))
+
+    @staticmethod
+    def _attack_key(event: LogEvent, threat: ThreatEvent) -> tuple:
+        return threat.threat_type, event.source_ip or event.mac_address or event.message
 
     def unfinished_lines(self, batch_id: str, count: int) -> list[int]:
         """Positions of the lines to process in a batch of ``count`` lines.

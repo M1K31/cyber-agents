@@ -186,7 +186,7 @@ def _ingest_line(
 
     ``source`` says how the line arrived, and ``router`` names the router if the
     sender knows it. Runs on the event-loop thread only: the SQLite connection
-    belongs to it.
+    belongs to it. Raises only if the line was not stored, so that it can be tried again.
     """
     if not line.strip():
         return
@@ -203,11 +203,18 @@ def _ingest_line(
             intake.forget(event, source)
             raise
     intake.record(source, readable=True)
-    # A copy is still checked: the first one may have been forged to hide this one.
-    for threat in engine.process_event(event, source, is_new=is_new):
-        known = intake.earlier_report(event, threat, source)
-        if known is None or (source == FEED_SOURCE and not _correct_report(engine.db, known, threat)):
+    try:
+        # A copy is still checked: the first one may have been forged to hide this one.
+        for threat in engine.process_event(event, source, is_new=is_new):
+            known = intake.earlier_report(event, threat, source)
+            if known is not None:
+                if source != FEED_SOURCE or _correct_report(engine.db, known, threat):
+                    continue
+                intake.remember_report(event, threat, source)
             asyncio.ensure_future(pipeline.handle_threat(threat))
+    except Exception:
+        # The line itself may hold private data, so it is not logged.
+        logger.exception("Could not check a syslog line for threats")
 
 
 def _correct_report(db: Database, known: ThreatEvent, threat: ThreatEvent) -> bool:

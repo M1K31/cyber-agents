@@ -270,6 +270,40 @@ def test_a_line_that_cannot_be_stored_is_taken_from_the_retry(run, monkeypatch, 
     run(scenario)
 
 
+def test_a_line_is_stored_once_when_old_lines_cannot_be_removed_at_first(run, monkeypatch):
+    async def scenario(w):
+        trim, broken = w.db._trim_log_ring, [True]
+
+        def failing():
+            if broken[0]:
+                raise RuntimeError("disk full")
+            trim()
+
+        monkeypatch.setattr(w.db, "_trim_log_ring", failing)
+        event = _from_hub(_data([_line()]))
+        assert (await w.post(event))[0] == 503
+        assert w.stored == []
+        broken[0] = False
+        assert (await w.post(event))[0] == 200
+        assert w.stored == [_line()]
+
+    run(scenario)
+
+
+def test_a_stored_line_is_not_stored_again_when_checking_it_fails(run, monkeypatch):
+    async def scenario(w):
+        def failing(*args, **kwargs):
+            raise RuntimeError("a bug in a detector")
+
+        monkeypatch.setattr(w.engine, "process_event", failing)
+        event = _from_hub(_data([_line(1), _line(2)]))
+        assert (await w.post(event))[0] == 200
+        assert (await w.post(event))[0] == 200
+        assert w.stored == [_line(1), _line(2)]
+
+    run(scenario)
+
+
 def test_an_attack_is_reported_even_if_the_profile_cannot_be_saved(run, monkeypatch):
     async def scenario(w):
         def failing(profile):
@@ -407,6 +441,21 @@ def test_an_alert_that_was_dealt_with_does_not_hide_the_same_attack_in_the_feed(
         w.db.update_threat_status(w.threats[0].id, ThreatStatus(status))
         await w.feed([_line(s) for s in range(5)])
         assert [t.status.value for t in sorted(w.db.get_threats(), key=lambda t: t.id)] == [status, "open"]
+
+    run(scenario)
+
+
+def test_a_new_alert_beside_one_that_was_dealt_with_covers_both_sources(run):
+    async def scenario(w):
+        lines = [_line(s) for s in range(5)]
+        w.direct(*_forged_burst(), _line(9).replace("fail", "success").replace("03:55", "04:50"))
+        await asyncio.sleep(0)
+        for threat in w.threats:
+            w.db.update_threat_status(threat.id, ThreatStatus.resolved)
+        await w.feed(lines)
+        w.direct(*lines)  # the same new attack, now over UDP
+        await asyncio.sleep(0)
+        assert [t.threat_type for t in w.db.get_threats(status="open")] == ["brute_force_burst"]
 
     run(scenario)
 

@@ -162,10 +162,11 @@ class Database:
                     event.raw_line,
                 ),
             )
-        self._trim_log_ring()
+            self._trim_log_ring()
         return cur.lastrowid  # type: ignore[return-value]
 
     def _trim_log_ring(self):
+        """Remove the oldest lines above the limit. The caller commits."""
         count = self.conn.execute("SELECT COUNT(*) FROM log_events").fetchone()[0]
         if count > LOG_RING_SIZE:
             excess = count - LOG_RING_SIZE
@@ -173,7 +174,6 @@ class Database:
                 "DELETE FROM log_events WHERE id IN (SELECT id FROM log_events ORDER BY id ASC LIMIT ?)",
                 (excess,),
             )
-            self.conn.commit()
 
     def get_recent_log_events(self, limit: int = 100) -> list[LogEvent]:
         rows = self.conn.execute(

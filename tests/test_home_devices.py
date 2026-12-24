@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 import pytest
 from test_router_log_feed import _line, run  # noqa: F401 (run is a fixture)
 
-from daemon import ecosystem_bridge, recon
+from daemon import db, ecosystem_bridge, recon, syslog_parser
 from daemon.detection import BruteForceDetector
 from daemon.models import AttackerProfile, EventType, LogEvent, Severity, ThreatEvent, ThreatStatus
 from daemon.notifications import format_threat_message
@@ -17,6 +17,24 @@ HOME = ["192.168.1.23", "10.0.0.7", "172.16.0.1", "172.31.255.9", "169.254.3.4",
         "fd12:3456::5", "fe80::1c2:3ff:fe04:5", "::1", "::ffff:192.168.1.23"]
 INTERNET = ["45.227.253.13", "172.15.0.1", "172.32.0.1", "192.169.1.1", "100.64.0.1", "2001:4860::8", "::ffff:8.8.8.8"]
 NOTE = "Home devices are not blocked automatically"
+
+
+class _Clock(datetime):
+    """A date well after the sample lines, whose time has no year, so that their deadlines have passed."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls(2026, 6, 1, 12, tzinfo=tz)
+
+    @classmethod
+    def utcnow(cls):
+        return cls.now()
+
+
+@pytest.fixture(autouse=True)
+def _fixed_date(monkeypatch):
+    monkeypatch.setattr(syslog_parser, "datetime", _Clock)
+    monkeypatch.setattr(db, "datetime", _Clock)
 
 
 def _sign_ins(kind: str, ip: str) -> list[str]:
@@ -130,7 +148,7 @@ def test_a_home_device_can_be_blocked_by_hand(run, monkeypatch):  # noqa: F811
 def test_an_alert_stored_with_a_deadline_before_the_update_is_not_blocked(run, monkeypatch):  # noqa: F811
     async def scenario(w):
         respond = _Respond(w, monkeypatch)
-        overdue = datetime.utcnow() - timedelta(minutes=5)
+        overdue = _Clock.utcnow() - timedelta(minutes=5)
         for ip, kind in [(HOME[0], "brute_force_burst"), (HOME[1], "another_rule"), (INTERNET[0], "brute_force_burst")]:
             w.db.insert_threat(ThreatEvent(timestamp=overdue, threat_type=kind, source_ip=ip, auto_block_at=overdue))
         await respond.settle()
