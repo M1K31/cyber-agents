@@ -16,7 +16,7 @@ from daemon import ecosystem_bridge
 from daemon.aegissiem_daemon import SyslogFileHandler, SyslogUDPProtocol, create_api
 from daemon.db import Database
 from daemon.detection import DetectionEngine
-from daemon.models import ThreatStatus
+from daemon.models import BlockedIP, ThreatStatus
 from daemon.response import ResponsePipeline
 from daemon.router_logs import RouterLogIntake
 
@@ -407,6 +407,35 @@ def test_an_alert_that_was_dealt_with_does_not_hide_the_same_attack_in_the_feed(
         w.db.update_threat_status(w.threats[0].id, ThreatStatus(status))
         await w.feed([_line(s) for s in range(5)])
         assert [t.status.value for t in sorted(w.db.get_threats(), key=lambda t: t.id)] == [status, "open"]
+
+    run(scenario)
+
+
+def test_an_alert_whose_block_was_called_off_does_not_hide_a_later_attack(run):
+    async def scenario(w):
+        w.direct(*_forged_burst())
+        await asyncio.sleep(0)
+        w.db.clear_auto_block_deadline(w.threats[0].id)
+        await w.feed([_line(s) for s in range(5)])
+        called_off, real = sorted(w.db.get_threats(), key=lambda t: t.id)
+        assert called_off.auto_block_at is None
+        assert real.auto_block_at - real.timestamp == timedelta(hours=3)
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("still_blocked", [True, False])
+def test_a_blocked_alert_covers_an_attack_only_while_the_address_is_blocked(run, still_blocked):
+    async def scenario(w):
+        w.direct(*_forged_burst())
+        await asyncio.sleep(0)
+        w.db.insert_blocked_ip(BlockedIP(ip=IP))
+        w.db.update_threat_status(w.threats[0].id, ThreatStatus.blocked)
+        if not still_blocked:
+            w.db.unblock_ip(IP)
+        await w.feed([_line(s) for s in range(5)])
+        statuses = [t.status.value for t in sorted(w.db.get_threats(), key=lambda t: t.id)]
+        assert statuses == (["blocked"] if still_blocked else ["blocked", "open"])
 
     run(scenario)
 

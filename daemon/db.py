@@ -256,21 +256,27 @@ class Database:
     def correct_threat(self, threat_id: int, threat: ThreatEvent) -> bool:
         """Replace the details of a stored threat with those of ``threat``.
 
-        Does nothing and returns False unless it is still open or its address is
-        blocked. An automatic block that was called off stays off.
+        Does nothing and returns False if the stored threat no longer protects
+        against this attack: it was dealt with, its address is not blocked any more,
+        or its automatic block was called off because of an event at another time.
         """
+        deadline = threat.auto_block_at.isoformat() if threat.auto_block_at else None
         with self.conn:
             cur = self.conn.execute(
-                """UPDATE threats SET timestamp = ?, router_name = ?, raw_log = ?,
-                       auto_block_at = CASE WHEN auto_block_at IS NULL THEN NULL ELSE ? END
-                   WHERE id = ? AND status IN ('open', 'blocked')""",
-                (
-                    threat.timestamp.isoformat(),
-                    threat.router_name,
-                    threat.raw_log,
-                    threat.auto_block_at.isoformat() if threat.auto_block_at else None,
-                    threat_id,
-                ),
+                """UPDATE threats SET timestamp = :time, router_name = :router, raw_log = :log,
+                       auto_block_at = CASE WHEN auto_block_at IS NULL THEN NULL ELSE :deadline END
+                   WHERE id = :id AND (
+                       (status = 'open' AND (auto_block_at IS NOT NULL OR :deadline IS NULL OR timestamp = :time))
+                       OR (status = 'blocked' AND EXISTS (
+                           SELECT 1 FROM blocked_ips
+                           WHERE blocked_ips.ip = threats.source_ip AND unblocked_at IS NULL)))""",
+                {
+                    "time": threat.timestamp.isoformat(),
+                    "router": threat.router_name,
+                    "log": threat.raw_log,
+                    "deadline": deadline,
+                    "id": threat_id,
+                },
             )
         return cur.rowcount > 0
 
