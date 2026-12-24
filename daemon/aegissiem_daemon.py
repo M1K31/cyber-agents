@@ -42,7 +42,7 @@ except ImportError:  # pragma: no cover - optional when running UDP/API-only
 from .db import Database
 from .detection import DetectionEngine
 from .honeypot import HoneypotManager
-from .models import ThreatStatus
+from .models import ThreatEvent, ThreatStatus
 from .response import ResponsePipeline
 from .router_logs import FEED_SOURCE, ROUTER_LOG_EVENT, RouterLogIntake, read_batch
 from .syslog_parser import parse_line
@@ -205,8 +205,23 @@ def _ingest_line(
     intake.record(source, readable=True)
     # A copy is still checked: the first one may have been forged to hide this one.
     for threat in engine.process_event(event, source, is_new=is_new):
-        if intake.is_new_threat(event, threat.threat_type, source):
+        known = intake.earlier_report(event, threat, source)
+        if known is None or (source == FEED_SOURCE and not _correct_report(engine.db, known, threat)):
             asyncio.ensure_future(pipeline.handle_threat(threat))
+
+
+def _correct_report(db: Database, known: ThreatEvent, threat: ThreatEvent) -> bool:
+    """Give the alert ``known`` the details of ``threat``, the same attack as AegisSIEM reports it.
+
+    The lines behind ``known`` may have been forged, for example with a later time to
+    put off the automatic block. False when ``threat`` needs an alert of its own,
+    because ``known`` was already dealt with or could not be corrected.
+    """
+    try:
+        return known.id is not None and db.correct_threat(known.id, threat)
+    except Exception:
+        logger.exception("Could not correct threat #%s", known.id)
+        return False
 
 
 def _ingest_lines(

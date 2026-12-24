@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from .models import EventType, LogEvent
+from .models import EventType, LogEvent, ThreatEvent
 
 ROUTER_LOG_EVENT = "siem.router_log"
 FEED_SOURCE = "aegissiem"
@@ -89,8 +89,8 @@ class RouterLogIntake:
         self._lines: OrderedDict[tuple, tuple[float, Counter]] = OrderedDict()
         # batch -> positions of the lines still to process
         self._batches: OrderedDict[str, list[int]] = OrderedDict()
-        # (threat type and target, time, sources that reported it)
-        self._threats: deque[tuple[tuple, datetime, set[str]]] = deque(maxlen=MAX_REMEMBERED_THREATS)
+        # (threat type and target, the threat as first reported, sources that reported it)
+        self._threats: deque[tuple[tuple, ThreatEvent, set[str]]] = deque(maxlen=MAX_REMEMBERED_THREATS)
 
     def record(self, source: str, *, readable: bool) -> None:
         """Note that a line arrived from ``source``."""
@@ -134,16 +134,20 @@ class RouterLogIntake:
         # Without the router's name, which only one of the copies may carry.
         return event.timestamp, event.source, event.message
 
-    def is_new_threat(self, event: LogEvent, threat_type: str, source: str) -> bool:
-        """False when another source already reported the attack that ``event`` revealed."""
-        attack = (threat_type, event.source_ip or event.mac_address or event.message)
-        for known, seen_at, sources in self._threats:
-            apart = abs((event.timestamp - seen_at).total_seconds())
-            if known == attack and source not in sources and apart <= SAME_ATTACK_SECONDS.get(threat_type, 0):
+    def earlier_report(self, event: LogEvent, threat: ThreatEvent, source: str) -> Optional[ThreatEvent]:
+        """The threat that another source already reported for the attack in ``threat``, if any.
+
+        ``event`` is the line that revealed ``threat``.
+        """
+        attack = (threat.threat_type, event.source_ip or event.mac_address or event.message)
+        allowed = SAME_ATTACK_SECONDS.get(threat.threat_type, 0)
+        for known_attack, known, sources in self._threats:
+            apart = abs((threat.timestamp - known.timestamp).total_seconds())
+            if known_attack == attack and source not in sources and apart <= allowed:
                 sources.add(source)
-                return False
-        self._threats.append((attack, event.timestamp, {source}))
-        return True
+                return known
+        self._threats.append((attack, threat, {source}))
+        return None
 
     def unfinished_lines(self, batch_id: str, count: int) -> list[int]:
         """Positions of the lines to process in a batch of ``count`` lines.

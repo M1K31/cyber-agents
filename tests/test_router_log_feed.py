@@ -16,6 +16,7 @@ from daemon import ecosystem_bridge
 from daemon.aegissiem_daemon import SyslogFileHandler, SyslogUDPProtocol, create_api
 from daemon.db import Database
 from daemon.detection import DetectionEngine
+from daemon.models import ThreatStatus
 from daemon.response import ResponsePipeline
 from daemon.router_logs import RouterLogIntake
 
@@ -61,6 +62,7 @@ class _World:
         self.udp = SyslogUDPProtocol(self.engine, self.pipeline, self.intake)
 
     async def _record(self, threat):
+        threat.id = self.db.insert_threat(threat)
         self.threats.append(threat)
 
     def direct(self, *lines):
@@ -365,6 +367,59 @@ def test_sources_that_notice_an_attack_on_different_lines_raise_one_threat(run, 
         w.direct(*lines[1:])  # the first datagram was lost
         await w.feed(lines[::-1][1:])
         assert [t.threat_type for t in w.threats] == [kind]
+
+    run(scenario)
+
+
+def _forged_burst():
+    """Five false attempts dated 55 minutes ahead, which would put off the automatic block."""
+    return [_line(s).replace("03:55", "04:50") for s in range(5)]
+
+
+def test_the_feed_corrects_an_alert_that_forged_lines_raised(run):
+    async def scenario(w):
+        w.direct(*_forged_burst())
+        await w.feed([_line(s) for s in range(5)])
+        [threat] = w.db.get_threats()
+        assert threat.timestamp.strftime("%H:%M:%S") == "03:55:04"
+        assert threat.auto_block_at - threat.timestamp == timedelta(hours=3)
+        assert (threat.router_name, threat.raw_log) == ("Home router", _line(4))
+
+    run(scenario)
+
+
+def test_forged_lines_do_not_change_an_alert_from_the_feed(run):
+    async def scenario(w):
+        await w.feed([_line(s) for s in range(5)])
+        before = w.db.get_threats()
+        w.direct(*_forged_burst())
+        await asyncio.sleep(0)
+        assert w.db.get_threats() == before
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("status", ["resolved", "acknowledged"])
+def test_an_alert_that_was_dealt_with_does_not_hide_the_same_attack_in_the_feed(run, status):
+    async def scenario(w):
+        w.direct(*_forged_burst())
+        await asyncio.sleep(0)
+        w.db.update_threat_status(w.threats[0].id, ThreatStatus(status))
+        await w.feed([_line(s) for s in range(5)])
+        assert [t.status.value for t in sorted(w.db.get_threats(), key=lambda t: t.id)] == [status, "open"]
+
+    run(scenario)
+
+
+def test_a_block_that_was_called_off_stays_off(run):
+    async def scenario(w):
+        lines = [_line(s) for s in range(5)]
+        w.direct(*lines)
+        await asyncio.sleep(0)
+        w.db.clear_auto_block_deadline(w.threats[0].id)
+        await w.feed(lines)
+        [threat] = w.db.get_threats()
+        assert threat.auto_block_at is None
 
     run(scenario)
 

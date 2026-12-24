@@ -253,6 +253,27 @@ class Database:
         )
         self.conn.commit()
 
+    def correct_threat(self, threat_id: int, threat: ThreatEvent) -> bool:
+        """Replace the details of a stored threat with those of ``threat``.
+
+        Does nothing and returns False unless it is still open or its address is
+        blocked. An automatic block that was called off stays off.
+        """
+        with self.conn:
+            cur = self.conn.execute(
+                """UPDATE threats SET timestamp = ?, router_name = ?, raw_log = ?,
+                       auto_block_at = CASE WHEN auto_block_at IS NULL THEN NULL ELSE ? END
+                   WHERE id = ? AND status IN ('open', 'blocked')""",
+                (
+                    threat.timestamp.isoformat(),
+                    threat.router_name,
+                    threat.raw_log,
+                    threat.auto_block_at.isoformat() if threat.auto_block_at else None,
+                    threat_id,
+                ),
+            )
+        return cur.rowcount > 0
+
     def clear_auto_block_deadline(self, threat_id: int) -> None:
         """Remove a threat's auto-block deadline.
 
