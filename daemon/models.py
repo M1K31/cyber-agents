@@ -40,6 +40,7 @@ class LogEvent(BaseModel):
     source_ip: Optional[str] = None
     mac_address: Optional[str] = None
     raw_line: str = ""
+    router: str = ""  # name of the router the line came from, when known
 
 
 class ThreatEvent(BaseModel):

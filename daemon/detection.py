@@ -117,7 +117,7 @@ class BruteForceDetector:
                 self._alerted.discard(ip)
                 return ThreatEvent(
                     timestamp=now,
-                    router_name=event.source,
+                    router_name=event.router or event.source,
                     threat_type="brute_force_success",
                     source_ip=ip,
                     severity=Severity.CRITICAL,
@@ -142,7 +142,7 @@ class BruteForceDetector:
             self._alerted.add(ip)
             return ThreatEvent(
                 timestamp=now,
-                router_name=event.source,
+                router_name=event.router or event.source,
                 threat_type="brute_force_burst",
                 source_ip=ip,
                 severity=Severity.HIGH,
@@ -155,7 +155,7 @@ class BruteForceDetector:
             self._alerted.add(f"{ip}_slow")
             return ThreatEvent(
                 timestamp=now,
-                router_name=event.source,
+                router_name=event.router or event.source,
                 threat_type="brute_force_slow",
                 source_ip=ip,
                 severity=Severity.HIGH,
@@ -204,7 +204,7 @@ class DeauthDetector:
             self._events[mac] = []  # Reset after alert
             return ThreatEvent(
                 timestamp=now,
-                router_name=event.source,
+                router_name=event.router or event.source,
                 threat_type="deauth_flood",
                 source_ip=None,
                 severity=Severity.HIGH,
@@ -241,7 +241,7 @@ class DNSRebindDetector:
 
         return ThreatEvent(
             timestamp=event.timestamp,
-            router_name=event.source,
+            router_name=event.router or event.source,
             threat_type="dns_rebind",
             source_ip=event.source_ip,
             severity=Severity.MEDIUM,

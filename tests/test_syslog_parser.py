@@ -1,0 +1,66 @@
+"""Router log lines, in every form they reach the daemon."""
+from __future__ import annotations
+
+from datetime import datetime
+
+import pytest
+
+from daemon.models import EventType
+from daemon.syslog_parser import parse_line
+
+IP = "45.227.253.13"
+MAC = "AA:BB:CC:DD:EE:FF"
+FAIL = f"[LOGIN][https][Web] fail ({IP})"
+DEAUTH = f"wlceventd_proc_event(527): eth7: Deauth_ind {MAC}, status: 0, reason: Unspecified reason (1), rssi:0"
+AT = datetime(2026, 3, 4, 3, 55, 16)
+
+
+def _fields(line: str):
+    event = parse_line(line, year=2026)
+    return event and (event.timestamp, event.source, event.message, event.event_type, event.source_ip, event.mac_address)
+
+
+@pytest.mark.parametrize("rest, source, message, kind, ip, mac", [
+    (f"router: HTTPD: {FAIL}", "router", f"HTTPD: {FAIL}", EventType.LOGIN_FAIL, IP, None),
+    (f"router: HTTPD: [LOGIN][http][APP] captcha error ({IP})", "router",
+     f"HTTPD: [LOGIN][http][APP] captcha error ({IP})", EventType.CAPTCHA_ERROR, IP, None),
+    (f"httpd[812]: HTTPD: [LOGIN][https][Web] success ({IP})", "httpd[812]",
+     f"HTTPD: [LOGIN][https][Web] success ({IP})", EventType.LOGIN_SUCCESS, IP, None),
+    (f"wlceventd: {DEAUTH}", "wlceventd", DEAUTH, EventType.DEAUTH, None, MAC),
+    ("dnsmasq[123]: DNS rebind attack: x.example", "dnsmasq[123]", "DNS rebind attack: x.example",
+     EventType.DNS_REBIND, None, None),
+    ("watchdog: start ddns.", "watchdog", "start ddns.", EventType.OTHER, None, None),
+])
+def test_existing_formats_parse_as_before(rest, source, message, kind, ip, mac):
+    assert _fields(f"Mar  4 03:55:16 {rest}") == (AT, source, message, kind, ip, mac)
+
+
+@pytest.mark.parametrize("line", [
+    "", "   ", "not a log line", "Mar  4 03:55:16 no program name here", "Feb 31 03:55:16 router: x",
+    "Mar  4 03:55:16 last message repeated: twice", "<134>", "<9999>Mar  4 03:55:16 router: x",
+])
+def test_other_text_is_still_not_a_log_line(line):
+    assert parse_line(line, year=2026) is None
+
+
+@pytest.mark.parametrize("outcome, kind", [
+    ("fail", EventType.LOGIN_FAIL), ("captcha error", EventType.CAPTCHA_ERROR), ("success", EventType.LOGIN_SUCCESS),
+])
+def test_a_login_line_that_starts_with_httpd_is_a_login(outcome, kind):
+    event = parse_line(f"Mar  4 03:55:16 HTTPD: [LOGIN][https][Web] {outcome} ({IP})", year=2026)
+    assert (event.source, event.event_type, event.source_ip) == ("HTTPD", kind, IP)
+
+
+@pytest.mark.parametrize("rest", [f"HTTPD: {FAIL}", f"router: HTTPD: {FAIL}", f"wlceventd: {DEAUTH}", "watchdog: start ddns."])
+@pytest.mark.parametrize("prefix, host", [("<134>", ""), ("", "RT-AX88U "), ("<4>", "RT-AX88U "), ("", "192.168.1.1 "), ("", "fe80::1 ")])
+def test_a_priority_and_a_host_name_change_nothing_else(rest, prefix, host):
+    plain = _fields(f"Mar  4 03:55:16 {rest}")
+    assert plain is not None
+    assert _fields(f"{prefix}Mar  4 03:55:16 {host}{rest}") == plain
+
+
+def test_the_host_name_is_kept_as_the_router_and_the_priority_is_dropped():
+    event = parse_line(f"<134>Mar  4 03:55:16 RT-AX88U HTTPD: {FAIL}\n", year=2026)
+    assert event.router == "RT-AX88U"
+    assert event.raw_line == f"Mar  4 03:55:16 RT-AX88U HTTPD: {FAIL}"
+    assert parse_line(f"Mar  4 03:55:16 HTTPD: {FAIL}", year=2026).router == ""

@@ -11,7 +11,12 @@ from .models import EventType, LogEvent
 
 # ── Regex patterns ──────────────────────────────────────────────────
 
-LINE_RE = re.compile(r"^(\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s+(\S+?):\s+(.*)$")
+_TIME = r"^(\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s+"
+LINE_RE = re.compile(_TIME + r"(\S+?):\s+(.*)$")
+# The same line with the sending device's name after the time.
+HOST_LINE_RE = re.compile(_TIME + r"(\S+)\s+(\S+?):\s+(.*)$")
+# Syslog sent over the network starts with a priority, such as "<134>".
+PRIORITY_RE = re.compile(r"^<\d{1,3}>")
 
 LOGIN_RE = re.compile(
     r"HTTPD:\s+\[LOGIN\]\[https?\]\[(Web|APP)\]\s+(fail|captcha error|success)\s+\((\d+\.\d+\.\d+\.\d+)\)"
@@ -55,6 +60,9 @@ def classify_event(message: str) -> tuple[EventType, Optional[str], Optional[str
 def parse_line(line: str, year: Optional[int] = None) -> Optional[LogEvent]:
     """Parse a single syslog line into a LogEvent.
 
+    Accepts lines as a log file holds them and as a router sends them over the
+    network, with a leading priority, the router's name after the time, or both.
+
     Args:
         line: Raw syslog line.
         year: Year to assume (syslog timestamps lack year). Defaults to current year.
@@ -62,15 +70,17 @@ def parse_line(line: str, year: Optional[int] = None) -> Optional[LogEvent]:
     Returns:
         LogEvent or None if the line doesn't match the expected format.
     """
-    line = line.strip()
+    line = PRIORITY_RE.sub("", line.strip()).strip()
     if not line:
         return None
 
-    m = LINE_RE.match(line)
-    if not m:
+    router = ""
+    if m := LINE_RE.match(line):
+        ts_str, source, message = m.groups()
+    elif m := HOST_LINE_RE.match(line):
+        ts_str, router, source, message = m.groups()
+    else:
         return None
-
-    ts_str, source, message = m.group(1), m.group(2), m.group(3)
 
     if year is None:
         year = datetime.now().year
@@ -80,7 +90,8 @@ def parse_line(line: str, year: Optional[int] = None) -> Optional[LogEvent]:
     except ValueError:
         return None
 
-    event_type, source_ip, mac_address = classify_event(message)
+    # Login lines usually start with "HTTPD:", which was split off as the source.
+    event_type, source_ip, mac_address = classify_event(f"{source}: {message}")
 
     return LogEvent(
         timestamp=timestamp,
@@ -90,6 +101,7 @@ def parse_line(line: str, year: Optional[int] = None) -> Optional[LogEvent]:
         source_ip=source_ip,
         mac_address=mac_address,
         raw_line=line,
+        router=router,
     )
 
 
