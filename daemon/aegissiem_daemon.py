@@ -19,9 +19,11 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import signal
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -85,8 +87,53 @@ def resolve_geoip_lookup(config: dict) -> bool:
     AEGISSIEM_GEOIP_LOOKUP wins over ``geoip_lookup`` in config.yml. Only a clear
     yes turns it on, so a typo never starts sending addresses.
     """
-    value = os.environ.get("AEGISSIEM_GEOIP_LOOKUP", "").strip() or config.get("geoip_lookup")
+    value = _geoip_env() or config.get("geoip_lookup")
     return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _geoip_env() -> str:
+    return os.environ.get("AEGISSIEM_GEOIP_LOOKUP", "").strip()
+
+
+def save_geoip_lookup(enabled: bool, path: Path) -> None:
+    """Set ``geoip_lookup`` in config.yml and leave everything else as it is.
+
+    Edits that one line rather than rewriting the file, so comments and layout
+    survive. Raises ValueError, changing nothing, if that cannot be done safely.
+    """
+    path = Path(os.path.realpath(path))
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    value = "true" if enabled else "false"
+
+    def _set_value(match: re.Match) -> str:
+        comment = match["comment"]
+        return f"geoip_lookup: {value}" + (f"  {comment}" if comment else "")
+
+    updated, found = re.subn(r"(?m)^geoip_lookup[ \t]*:[^#\n]*(?P<comment>#.*)?$", _set_value, text)
+    if not found:
+        updated = text + ("\n" if text and not text.endswith("\n") else "") + f"geoip_lookup: {value}\n"
+
+    try:
+        before = yaml.safe_load(text) or {}
+        safe = isinstance(before, dict) and yaml.safe_load(updated) == {**before, "geoip_lookup": enabled}
+    except yaml.YAMLError:
+        safe = False
+    if not safe:
+        raise ValueError("geoip_lookup could not be set without affecting the rest of the file")
+
+    # Write beside it and swap, so a crash never leaves half a config file. A new
+    # file is private to its owner; an existing one keeps its permissions.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".config-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(updated)
+        if path.exists():
+            os.chmod(tmp, path.stat().st_mode & 0o7777)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
 
 
 def ensure_ollama(config: dict):
@@ -452,6 +499,41 @@ def create_api(db: Database, pipeline: ResponsePipeline, *, step_up_auth: Any = 
         limit = int(request.query.get("limit", "100"))
         profiles = db.get_profiles(limit=limit)
         return web.json_response([p.model_dump(mode="json") for p in profiles])
+
+    def _geoip_setting() -> dict[str, bool]:
+        return {"enabled": pipeline.geoip_lookup, "locked_by_env": bool(_geoip_env())}
+
+    async def get_geoip_setting(request: web.Request) -> web.Response:
+        return web.json_response(_geoip_setting())
+
+    async def post_geoip_setting(request: web.Request) -> web.Response:
+        body = await _read_json_optional(request)
+        if _is_cross_site_browser(request):
+            return web.json_response({"detail": "Cross-site request rejected"}, status=403)
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            return web.json_response({"detail": "enabled must be true or false"}, status=400)
+        if _geoip_env():
+            return web.json_response(
+                {"detail": "Set by AEGISSIEM_GEOIP_LOOKUP in the daemon's environment; change it there"},
+                status=409,
+            )
+        auth_info = _authenticate_privileged(request, body)
+        if auth_info is None:
+            return web.json_response(
+                {"detail": "Valid TOTP 2FA, Passkey, or Device-Key step-up required to change GeoIP lookups"},
+                status=401,
+            )
+        try:
+            save_geoip_lookup(enabled, CONFIG_PATH)
+        except (OSError, ValueError) as exc:
+            logger.error("Could not save the GeoIP setting: %s", exc)
+            return web.json_response(
+                {"detail": f"Could not save the setting. Set geoip_lookup in {CONFIG_PATH} by hand"}, status=500
+            )
+        pipeline.geoip_lookup = enabled
+        logger.info("GeoIP lookups turned %s by %s", "on" if enabled else "off", auth_info[0])
+        return web.json_response(_geoip_setting())
 
     async def get_honeypot_events(request: web.Request) -> web.Response:
         limit = int(request.query.get("limit", "100"))
@@ -946,6 +1028,8 @@ def create_api(db: Database, pipeline: ResponsePipeline, *, step_up_auth: Any = 
     app.router.add_post("/api/threats/{id}/block", post_block_threat)
     app.router.add_post("/api/threats/{id}/resolve", post_resolve_threat)
     app.router.add_get("/api/profiles", get_profiles)
+    app.router.add_get("/api/settings/geoip", get_geoip_setting)
+    app.router.add_post("/api/settings/geoip", post_geoip_setting)
     app.router.add_get("/api/honeypot/events", get_honeypot_events)
     app.router.add_get("/api/approvals", get_approvals)
     app.router.add_post("/api/approvals/{id}/approve", post_approve)

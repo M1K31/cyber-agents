@@ -160,7 +160,12 @@ async function apiPost(path, body) {
             var errBody = await resp.json();
             detail = errBody.detail || errBody.status || '';
         } catch (_) {}
-        throw new Error('POST ' + path + ': ' + resp.status + (detail ? ' (' + detail + ')' : ''));
+        var err = new Error('POST ' + path + ': ' + resp.status + (detail ? ' (' + detail + ')' : ''));
+        // The HTTP status, so callers can branch on it (e.g. a 401 step-up)
+        // without parsing the message — a path or resource id could itself
+        // contain the number.
+        err.status = resp.status;
+        throw err;
     }
     return resp.json();
 }
@@ -248,7 +253,9 @@ function renderProfiles(profiles) {
             el('td', null, [escalationBadge(p.escalation_level)]),
             el('td', { textContent: String(p.total_attempts != null ? p.total_attempts : '') }),
             el('td', { textContent: String(p.country || '') }),
-            el('td', { textContent: String(p.asn_org || '') }),
+            p.asn_org || geoipSetting === null || geoipSetting.enabled
+                ? el('td', { textContent: String(p.asn_org || '') })
+                : el('td', { className: 'cell-off', textContent: 'GeoIP off' }),
             el('td', { textContent: String(p.reverse_dns || '') }),
             el('td', { textContent: timeAgo(p.last_seen), title: String(p.last_seen || '') })
         ]);
@@ -382,6 +389,62 @@ async function actionDeny(id) {
     }
 }
 
+// ── GeoIP Setting ──
+
+var geoipSetting = null;
+// Counts changes, so a poll that started before one cannot show the old state.
+var geoipChanges = 0;
+var geoipSaving = false;
+
+function renderGeoipSetting(setting) {
+    geoipSetting = setting;
+    var button = document.getElementById('geoip-switch');
+    button.setAttribute('aria-checked', String(setting.enabled));
+    button.disabled = setting.locked_by_env;
+    document.getElementById('geoip-state').textContent = setting.enabled ? 'On' : 'Off';
+    if (setting.locked_by_env) {
+        setGeoipMessage("Set by AEGISSIEM_GEOIP_LOOKUP in the daemon's environment. Change it there.");
+    }
+}
+
+function setGeoipMessage(text, isError) {
+    var message = document.getElementById('geoip-message');
+    message.className = 'setting-message' + (isError ? ' error' : '');
+    if (message.textContent !== text) message.textContent = text;
+}
+
+async function actionToggleGeoip() {
+    if (geoipSaving || !geoipSetting) return;
+    var code = document.getElementById('totp-code');
+    if (!code.value.trim()) {
+        setGeoipMessage('Not changed. Enter your 6-digit code at the top of the page, then use the switch again.', true);
+        code.focus();
+        return;
+    }
+    geoipSaving = true;
+    try {
+        var saved = await postWithTotp('/api/settings/geoip', { enabled: !geoipSetting.enabled });
+        geoipChanges++;
+        renderGeoipSetting(saved);
+        setGeoipMessage(saved.enabled ? 'GeoIP lookups are on.' : 'GeoIP lookups are off.');
+        refreshAll();
+    } catch (err) {
+        if (err.status === 401) {
+            code.value = '';
+            code.focus();
+            setGeoipMessage('Not changed. That code was not accepted. Enter a new 6-digit code, then use the switch again. If you have not set up two-factor sign-in yet, use Setup 2FA first.', true);
+        } else {
+            setGeoipMessage('Not changed. ' + err.message, true);
+        }
+    } finally {
+        geoipSaving = false;
+    }
+}
+
+function initGeoipSetting() {
+    document.getElementById('geoip-switch').addEventListener('click', actionToggleGeoip);
+}
+
 // ── Policy Bar & Step-Up Controls ──
 
 function initPolicyControls() {
@@ -510,6 +573,7 @@ function initEnrollPanel() {
 // ── Polling ──
 
 async function refreshAll() {
+    var geoipChangesBefore = geoipChanges;
     try {
         var results = await Promise.all([
             apiGet('/api/status'),
@@ -518,13 +582,15 @@ async function refreshAll() {
             apiGet('/api/profiles'),
             apiGet('/api/honeypot/events'),
             apiGet('/api/approvals'),
-            apiGet('/api/policy/state')
+            apiGet('/api/policy/state'),
+            apiGet('/api/settings/geoip')
         ]);
 
         setConnected(true);
         renderStatus(results[0]);
         renderThreats(results[1]);
         renderBlocked(results[2]);
+        if (geoipChanges === geoipChangesBefore) renderGeoipSetting(results[7]);
         renderProfiles(results[3]);
         renderHoneypot(results[4]);
         renderApprovals(results[5]);
@@ -545,6 +611,7 @@ function startPolling() {
     initUiAssetsNotice();
     initPolicyControls();
     initEnrollPanel();
+    initGeoipSetting();
     refreshAll();
     pollTimer = setInterval(refreshAll, POLL_INTERVAL);
 }

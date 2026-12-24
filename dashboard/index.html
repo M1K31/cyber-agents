@@ -113,6 +113,17 @@
         <!-- Attacker Profiles Table -->
         <section class="dashboard-card">
             <h2>Attacker Profiles</h2>
+            <div id="geoip-setting" class="setting-row">
+                <div class="setting-text">
+                    <div id="geoip-label" class="setting-label">GeoIP lookups</div>
+                    <p id="geoip-help">Adds the location and network owner (ASN Org) of attackers detected from now on. Sends each attacker's public IP address to ip-api.com over an unencrypted connection. Enter your 6-digit code at the top of the page before you change this.</p>
+                    <p id="geoip-message" class="setting-message" role="status"></p>
+                </div>
+                <button id="geoip-switch" type="button" class="switch" role="switch" aria-checked="false" aria-labelledby="geoip-label" aria-describedby="geoip-help" disabled>
+                    <span class="switch-track" aria-hidden="true"></span>
+                    <span id="geoip-state" class="switch-state" aria-hidden="true">--</span>
+                </button>
+            </div>
             <div class="table-wrapper">
                 <table id="profiles-table">
                     <thead>
