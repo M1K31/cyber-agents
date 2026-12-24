@@ -457,6 +457,46 @@ def test_both_sources_at_the_same_moment_raise_one_alert(run, first_is_stored):
     run(scenario)
 
 
+@pytest.mark.parametrize("feed_is_first", [True, False])
+@pytest.mark.parametrize("moment", ["before the first alert fails", "right after it failed", "later"])
+def test_the_second_report_survives_when_the_first_alert_cannot_be_stored(run, moment, feed_is_first):
+    async def scenario(w):
+        record, calls = w.pipeline.handle_threat, []
+        lines = [_line(s) for s in range(5)]
+
+        def feed():
+            pairs = [(line, "Home router") for line in lines]
+            daemon_mod._ingest_lines(w.engine, w.pipeline, pairs, w.intake, "aegissiem")
+
+        def direct():
+            w.direct(*(lines if feed_is_first else _forged_burst()))
+
+        first, second = (feed, direct) if feed_is_first else (direct, feed)
+
+        async def handle(threat):
+            calls.append(threat)
+            if len(calls) == 1:
+                if moment == "right after it failed":
+                    asyncio.get_running_loop().call_soon(second)  # runs before the task's own callbacks
+                raise RuntimeError("disk full")
+            await record(threat)
+
+        w.pipeline.handle_threat = handle
+        first()
+        if moment == "before the first alert fails":
+            second()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        if moment == "later":
+            second()
+            await asyncio.sleep(0)
+        [threat] = w.db.get_threats()
+        assert threat.raw_log == lines[4]
+        assert len(calls) == 2
+
+    run(scenario)
+
+
 def test_forged_lines_do_not_change_an_alert_from_the_feed(run):
     async def scenario(w):
         await w.feed([_line(s) for s in range(5)])

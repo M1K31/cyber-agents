@@ -208,10 +208,16 @@ def _ingest_line(
         for threat in engine.process_event(event, source, is_new=is_new):
             known = intake.earlier_report(event, threat, source)
             if known is not None:
-                if source != FEED_SOURCE or _correct_report(engine.db, intake, known, threat):
+                if source == FEED_SOURCE:
+                    is_covered = _correct_report(engine.db, intake, known, threat)
+                else:
+                    # Without an id, storing the first alert is still to come or has failed
+                    is_covered = known.id is not None or intake.correct_pending(known, {})
+                if is_covered:
                     continue
                 intake.remember_report(event, threat, source)
-            intake.track(threat, asyncio.ensure_future(pipeline.handle_threat(threat)))
+            intake.expect(threat)
+            asyncio.ensure_future(intake.respond(threat, pipeline.handle_threat))
     except Exception:
         # The line itself may hold private data, so it is not logged.
         logger.exception("Could not check a syslog line for threats")
@@ -226,11 +232,8 @@ def _correct_report(db: Database, intake: RouterLogIntake, known: ThreatEvent, t
     """
     if known.id is None:
         # Not stored yet, or storing it failed
-        if not intake.is_pending(known):
-            return False
-        for detail in ("timestamp", "router_name", "raw_log", "auto_block_at"):
-            setattr(known, detail, getattr(threat, detail))
-        return True
+        details = ("timestamp", "router_name", "raw_log", "auto_block_at")
+        return intake.correct_pending(known, {name: getattr(threat, name) for name in details})
     try:
         return db.correct_threat(known.id, threat)
     except Exception:

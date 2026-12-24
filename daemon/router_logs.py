@@ -6,14 +6,16 @@ Someone who uses both gets most security events twice, so each is counted once.
 
 from __future__ import annotations
 
-import asyncio
+import logging
 import time
 from collections import Counter, OrderedDict, deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from .models import EventType, LogEvent, ThreatEvent
+
+logger = logging.getLogger(__name__)
 
 ROUTER_LOG_EVENT = "siem.router_log"
 FEED_SOURCE = "aegissiem"
@@ -92,8 +94,8 @@ class RouterLogIntake:
         self._batches: OrderedDict[str, list[int]] = OrderedDict()
         # (threat type and target, the threat as first reported, sources that reported it)
         self._threats: deque[tuple[tuple, ThreatEvent, set[str]]] = deque(maxlen=MAX_REMEMBERED_THREATS)
-        # Responses that are still running, with the threat each one stores first
-        self._responses: dict[asyncio.Future, ThreatEvent] = {}
+        # Alerts whose response has not finished, by id(): whether another source reported them too
+        self._pending: dict[int, bool] = {}
 
     def record(self, source: str, *, readable: bool) -> None:
         """Note that a line arrived from ``source``."""
@@ -156,14 +158,34 @@ class RouterLogIntake:
         """Remember an alert, so that another source's report of the same attack finds it."""
         self._threats.append((self._attack_key(event, threat), threat, {source}))
 
-    def track(self, threat: ThreatEvent, response: asyncio.Future) -> None:
-        """Remember that ``response``, which stores ``threat`` first, is running."""
-        self._responses[response] = threat
-        response.add_done_callback(self._responses.pop)
+    async def respond(self, threat: ThreatEvent, handle: Callable[[ThreatEvent], Awaitable[None]]) -> None:
+        """Run ``handle``, which stores ``threat`` first.
 
-    def is_pending(self, threat: ThreatEvent) -> bool:
-        """True while the response to ``threat`` has not finished."""
-        return any(running is threat for running in self._responses.values())
+        If it cannot be stored, but another source reported the attack in the
+        meantime, that report gets its own attempt.
+        """
+        try:
+            await handle(threat)
+        except Exception:
+            if threat.id is not None or not self._pending[id(threat)]:
+                raise
+            logger.exception("Could not store an alert; trying again for the second report")
+            await handle(threat)
+        finally:
+            del self._pending[id(threat)]
+
+    def expect(self, threat: ThreatEvent) -> None:
+        """Call this before ``respond`` is scheduled, which happens a moment later."""
+        self._pending[id(threat)] = False
+
+    def correct_pending(self, threat: ThreatEvent, details: dict) -> bool:
+        """Change an alert that is about to be stored. False when it is not."""
+        if id(threat) not in self._pending:
+            return False
+        for name, value in details.items():
+            setattr(threat, name, value)
+        self._pending[id(threat)] = True
+        return True
 
     @staticmethod
     def _attack_key(event: LogEvent, threat: ThreatEvent) -> tuple:
