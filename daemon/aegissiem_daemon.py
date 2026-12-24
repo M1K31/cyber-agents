@@ -208,24 +208,31 @@ def _ingest_line(
         for threat in engine.process_event(event, source, is_new=is_new):
             known = intake.earlier_report(event, threat, source)
             if known is not None:
-                if source != FEED_SOURCE or _correct_report(engine.db, known, threat):
+                if source != FEED_SOURCE or _correct_report(engine.db, intake, known, threat):
                     continue
                 intake.remember_report(event, threat, source)
-            asyncio.ensure_future(pipeline.handle_threat(threat))
+            intake.track(threat, asyncio.ensure_future(pipeline.handle_threat(threat)))
     except Exception:
         # The line itself may hold private data, so it is not logged.
         logger.exception("Could not check a syslog line for threats")
 
 
-def _correct_report(db: Database, known: ThreatEvent, threat: ThreatEvent) -> bool:
+def _correct_report(db: Database, intake: RouterLogIntake, known: ThreatEvent, threat: ThreatEvent) -> bool:
     """Give the alert ``known`` the details of ``threat``, the same attack as AegisSIEM reports it.
 
     The lines behind ``known`` may have been forged, for example with a later time to
     put off the automatic block. False when ``threat`` needs an alert of its own,
     because ``known`` was already dealt with or could not be corrected.
     """
+    if known.id is None:
+        # Not stored yet, or storing it failed
+        if not intake.is_pending(known):
+            return False
+        for detail in ("timestamp", "router_name", "raw_log", "auto_block_at"):
+            setattr(known, detail, getattr(threat, detail))
+        return True
     try:
-        return known.id is not None and db.correct_threat(known.id, threat)
+        return db.correct_threat(known.id, threat)
     except Exception:
         logger.exception("Could not correct threat #%s", known.id)
         return False

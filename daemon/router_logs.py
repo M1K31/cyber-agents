@@ -6,6 +6,7 @@ Someone who uses both gets most security events twice, so each is counted once.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections import Counter, OrderedDict, deque
 from datetime import datetime, timezone
@@ -91,6 +92,8 @@ class RouterLogIntake:
         self._batches: OrderedDict[str, list[int]] = OrderedDict()
         # (threat type and target, the threat as first reported, sources that reported it)
         self._threats: deque[tuple[tuple, ThreatEvent, set[str]]] = deque(maxlen=MAX_REMEMBERED_THREATS)
+        # Responses that are still running, with the threat each one stores first
+        self._responses: dict[asyncio.Future, ThreatEvent] = {}
 
     def record(self, source: str, *, readable: bool) -> None:
         """Note that a line arrived from ``source``."""
@@ -152,6 +155,15 @@ class RouterLogIntake:
     def remember_report(self, event: LogEvent, threat: ThreatEvent, source: str) -> None:
         """Remember an alert, so that another source's report of the same attack finds it."""
         self._threats.append((self._attack_key(event, threat), threat, {source}))
+
+    def track(self, threat: ThreatEvent, response: asyncio.Future) -> None:
+        """Remember that ``response``, which stores ``threat`` first, is running."""
+        self._responses[response] = threat
+        response.add_done_callback(self._responses.pop)
+
+    def is_pending(self, threat: ThreatEvent) -> bool:
+        """True while the response to ``threat`` has not finished."""
+        return any(running is threat for running in self._responses.values())
 
     @staticmethod
     def _attack_key(event: LogEvent, threat: ThreatEvent) -> tuple:

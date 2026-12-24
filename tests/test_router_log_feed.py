@@ -429,6 +429,34 @@ def test_the_feed_corrects_an_alert_that_forged_lines_raised(run):
     run(scenario)
 
 
+@pytest.mark.parametrize("first_is_stored", [True, False])
+def test_both_sources_at_the_same_moment_raise_one_alert(run, first_is_stored):
+    async def scenario(w):
+        record, calls = w.pipeline.handle_threat, []
+
+        async def handle(threat):
+            calls.append(threat)
+            if len(calls) == 1 and not first_is_stored:
+                raise RuntimeError("disk full")
+            await record(threat)
+
+        w.pipeline.handle_threat = handle
+        lines = [_line(s) for s in range(5)]
+        w.direct(*_forged_burst())
+        if not first_is_stored:
+            await asyncio.sleep(0)  # its alert is lost
+            await asyncio.sleep(0)
+        # Before the first alert is stored, unless that failed
+        daemon_mod._ingest_lines(w.engine, w.pipeline, [(line, "Home router") for line in lines], w.intake, "aegissiem")
+        await asyncio.sleep(0)
+        [threat] = w.db.get_threats()
+        assert (threat.router_name, threat.raw_log, threat.timestamp.minute) == ("Home router", lines[4], 55)
+        assert _has_full_delay(threat)
+        assert len(calls) == (1 if first_is_stored else 2)
+
+    run(scenario)
+
+
 def test_forged_lines_do_not_change_an_alert_from_the_feed(run):
     async def scenario(w):
         await w.feed([_line(s) for s in range(5)])
