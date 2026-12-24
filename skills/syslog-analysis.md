@@ -11,7 +11,7 @@ ASUS router syslog follows: `Mon DD HH:MM:SS source: message`
 ## Event Patterns
 
 ### Login Events
-Pattern: `HTTPD: [LOGIN][https][Web|APP] fail|success|captcha error (IP_ADDRESS)`
+Pattern: `HTTPD: [LOGIN][https][Web|APP] fail|failed|success|successful|captcha error (IP_ADDRESS)`
 - `fail` → EventType.LOGIN_FAIL
 - `success` → EventType.LOGIN_SUCCESS
 - `captcha error` → EventType.CAPTCHA_ERROR
@@ -21,7 +21,7 @@ Pattern: `Deauth_ind MAC_ADDRESS, status: N, reason: REASON_TEXT (CODE)`
 - Filter band steering: "Previous authentication no longer valid", "Deauthenticated because sending station is leaving..."
 
 ### DNS Rebinding
-Pattern: `DNS rebind` (case-insensitive anywhere in message)
+Pattern: `DNS-rebind` or `DNS rebind` (case-insensitive anywhere in message)
 
 ## Detection Thresholds
 

@@ -64,3 +64,43 @@ def test_the_host_name_is_kept_as_the_router_and_the_priority_is_dropped():
     assert event.router == "RT-AX88U"
     assert event.raw_line == f"Mar  4 03:55:16 RT-AX88U HTTPD: {FAIL}"
     assert parse_line(f"Mar  4 03:55:16 HTTPD: {FAIL}", year=2026).router == ""
+
+
+# ── What the firmware writes ────────────────────────────────────────
+# From the published source: httpd/web.c, dnsmasq/src/forward.c and
+# busybox/sysklogd/syslogd.c, which puts a priority and a host name on every
+# line it sends over the network.
+
+
+@pytest.mark.parametrize("outcome, kind", [
+    ("fail", EventType.LOGIN_FAIL), ("failed", EventType.LOGIN_FAIL),
+    ("success", EventType.LOGIN_SUCCESS), ("successful", EventType.LOGIN_SUCCESS),
+    ("captcha error", EventType.CAPTCHA_ERROR),
+])
+@pytest.mark.parametrize("channel", ["[http][Web]", "[https][APP]"])
+def test_both_spellings_of_a_sign_in_are_read(outcome, kind, channel):
+    event = parse_line(f"Mar  4 03:55:16 HTTPD: [LOGIN]{channel} {outcome} ({IP})", year=2026)
+    assert (event.event_type, event.source_ip) == (kind, IP)
+
+
+@pytest.mark.parametrize("outcome", ["failure", "successfully", "fail ed"])
+def test_other_words_are_not_a_sign_in(outcome):
+    assert parse_line(f"Mar  4 03:55:16 HTTPD: [LOGIN][https][Web] {outcome} ({IP})", year=2026).event_type == EventType.OTHER
+
+
+@pytest.mark.parametrize("text", ["DNS rebind", "DNS-rebind", "dns-rebind"])
+@pytest.mark.parametrize("source", ["dnsmasq", "dnsmasq[123]"])
+def test_both_spellings_of_dns_rebinding_are_read(text, source):
+    event = parse_line(f"Mar  4 03:55:16 {source}: possible {text} attack detected: nas.example", year=2026)
+    assert (event.source, event.event_type) == (source, EventType.DNS_REBIND)
+
+
+@pytest.mark.parametrize("rest, kind, ip, mac", [
+    (f"HTTPD: [LOGIN][https][Web] failed ({IP})", EventType.LOGIN_FAIL, IP, None),
+    (f"wlceventd: {DEAUTH}", EventType.DEAUTH, None, MAC),
+    ("dnsmasq[123]: possible DNS-rebind attack detected: nas.example", EventType.DNS_REBIND, None, None),
+])
+def test_lines_exactly_as_the_router_sends_them(rest, kind, ip, mac):
+    event = parse_line(f"<12>Mar  4 03:55:16 RT-AX88U-1234 {rest}\n", year=2026)
+    assert (event.timestamp, event.router, event.event_type, event.source_ip, event.mac_address) == (
+        AT, "RT-AX88U-1234", kind, ip, mac)

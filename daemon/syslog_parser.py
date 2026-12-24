@@ -18,15 +18,16 @@ HOST_LINE_RE = re.compile(_TIME + r"(\S+)\s+(\S+?):\s+(.*)$")
 # Syslog sent over the network starts with a priority, such as "<134>".
 PRIORITY_RE = re.compile(r"^<\d{1,3}>")
 
+# Older firmware writes "fail" and "success", newer "failed" and "successful".
 LOGIN_RE = re.compile(
-    r"HTTPD:\s+\[LOGIN\]\[https?\]\[(Web|APP)\]\s+(fail|captcha error|success)\s+\((\d+\.\d+\.\d+\.\d+)\)"
+    r"HTTPD:\s+\[LOGIN\]\[https?\]\[(Web|APP)\]\s+(fail(?:ed)?|captcha error|success(?:ful)?)\s+\((\d+\.\d+\.\d+\.\d+)\)"
 )
 
 DEAUTH_RE = re.compile(
     r"Deauth_ind\s+([0-9A-Fa-f:]{17}),\s+status:\s+(\d+),\s+reason:\s+(.+?)\s+\((\d+)\)"
 )
 
-DNS_REBIND_RE = re.compile(r"DNS rebind", re.IGNORECASE)
+DNS_REBIND_RE = re.compile(r"DNS[- ]rebind", re.IGNORECASE)
 
 
 def classify_event(message: str) -> tuple[EventType, Optional[str], Optional[str]]:
@@ -39,11 +40,11 @@ def classify_event(message: str) -> tuple[EventType, Optional[str], Optional[str
     if login_match:
         outcome = login_match.group(2).lower()
         ip = login_match.group(3)
-        if outcome == "fail":
+        if outcome.startswith("fail"):
             return EventType.LOGIN_FAIL, ip, None
         elif outcome == "captcha error":
             return EventType.CAPTCHA_ERROR, ip, None
-        elif outcome == "success":
+        elif outcome.startswith("success"):
             return EventType.LOGIN_SUCCESS, ip, None
 
     deauth_match = DEAUTH_RE.search(message)

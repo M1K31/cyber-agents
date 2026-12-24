@@ -118,6 +118,19 @@ def test_lines_from_the_hub_are_stored_in_order_and_raise_a_threat(run):
     run(scenario)
 
 
+def test_current_firmware_lines_raise_threats_over_udp(run):
+    async def scenario(w):
+        w.direct(*[f"<12>Mar  4 03:55:{s:02d} RT-AX88U HTTPD: [LOGIN][https][Web] failed ({IP})\n" for s in range(5)],
+                 f"<14>Mar  4 03:55:09 RT-AX88U HTTPD: [LOGIN][https][Web] successful ({IP})\n",
+                 "<28>Mar  4 03:55:10 RT-AX88U dnsmasq[123]: possible DNS-rebind attack detected: nas.example\n")
+        await asyncio.sleep(0)
+        assert [(t.threat_type, t.router_name) for t in w.threats] == [
+            ("brute_force_burst", "RT-AX88U"), ("brute_force_success", "RT-AX88U"), ("dns_rebind", "RT-AX88U")
+        ]
+
+    run(scenario)
+
+
 def test_a_peer_that_signs_the_request_is_accepted_too(run):
     async def scenario(w):
         status, _ = await w.post(*_from_peer(_data([_line()])))
