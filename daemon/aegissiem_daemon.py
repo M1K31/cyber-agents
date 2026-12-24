@@ -24,6 +24,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -43,12 +44,16 @@ from .detection import DetectionEngine
 from .honeypot import HoneypotManager
 from .models import ThreatStatus
 from .response import ResponsePipeline
+from .router_logs import FEED_SOURCE, ROUTER_LOG_EVENT, RouterLogIntake, read_batch
 from .syslog_parser import parse_line
 
 logger = logging.getLogger("aegissiem")
 
 CONFIG_PATH = Path.home() / ".aegissiem-daemon" / "config.yml"
 VAULT_THREAT_DIR = Path.home() / ".aegissiem-daemon" / "vault" / "threat-data"
+
+# Same limit as for a signed request. The Hub stops retrying well before this.
+MAX_EVENT_AGE_SECONDS = 300
 
 
 def load_config(path: Path = CONFIG_PATH) -> dict:
@@ -169,16 +174,46 @@ def write_threat_json(threats: list[dict], output_dir: Path = VAULT_THREAT_DIR):
 
 # ── Syslog input ───────────────────────────────────────────────────
 
-def _ingest_line(engine: DetectionEngine, pipeline: ResponsePipeline, line: str) -> None:
+def _ingest_line(
+    engine: DetectionEngine,
+    pipeline: ResponsePipeline,
+    line: str,
+    intake: RouterLogIntake,
+    source: str,
+    router: str = "",
+) -> None:
     """Store one syslog line and respond to any threat it reveals.
 
-    Runs on the event-loop thread only: the SQLite connection belongs to it.
+    ``source`` says how the line arrived, and ``router`` names the router if the
+    sender knows it. Runs on the event-loop thread only: the SQLite connection
+    belongs to it.
     """
+    if not line.strip():
+        return
     event = parse_line(line)
-    if event:
-        engine.db.insert_log_event(event)
-        for threat in engine.process_event(event):
-            asyncio.ensure_future(pipeline.handle_threat(threat))
+    intake.record(source, readable=event is not None)
+    if event is None or not intake.is_new(event, source):
+        return
+    event.router = router or event.router
+    engine.db.insert_log_event(event)
+    for threat in engine.process_event(event):
+        asyncio.ensure_future(pipeline.handle_threat(threat))
+
+
+def _ingest_lines(
+    engine: DetectionEngine,
+    pipeline: ResponsePipeline,
+    lines: list[tuple[str, str]],
+    intake: RouterLogIntake,
+    source: str,
+) -> None:
+    """Ingest ``(line, router)`` pairs in order; one that fails does not stop the rest."""
+    for line, router in lines:
+        try:
+            _ingest_line(engine, pipeline, line, intake, source, router)
+        except Exception:
+            # The line itself may hold private data, so it is not logged.
+            logger.exception("Could not process a syslog line")
 
 
 class SyslogFileHandler(FileSystemEventHandler):
@@ -188,11 +223,18 @@ class SyslogFileHandler(FileSystemEventHandler):
     file; the lines are handed to the event loop, which does all database work.
     """
 
-    def __init__(self, engine: DetectionEngine, pipeline: ResponsePipeline, loop: asyncio.AbstractEventLoop):
+    def __init__(
+        self,
+        engine: DetectionEngine,
+        pipeline: ResponsePipeline,
+        loop: asyncio.AbstractEventLoop,
+        intake: Optional[RouterLogIntake] = None,
+    ):
         super().__init__()
         self.engine = engine
         self.pipeline = pipeline
         self.loop = loop
+        self.intake = intake or RouterLogIntake("file")
         self._position: int = 0
         self._file_id: Optional[tuple[int, int]] = None
         self._path: Optional[str] = None
@@ -243,27 +285,25 @@ class SyslogFileHandler(FileSystemEventHandler):
         if not end:
             return
         self._position += end
-        lines = data[:end].decode(errors="replace").split("\n")
-        self.loop.call_soon_threadsafe(self._ingest_lines, lines)
-
-    def _ingest_lines(self, lines: list[str]):
-        for line in lines:
-            try:
-                _ingest_line(self.engine, self.pipeline, line)
-            except Exception:
-                # The line itself may hold private data, so it is not logged.
-                logger.exception("Could not process a syslog line")
+        lines = [(line, "") for line in data[:end].decode(errors="replace").split("\n")]
+        self.loop.call_soon_threadsafe(_ingest_lines, self.engine, self.pipeline, lines, self.intake, "file")
 
 
 class SyslogUDPProtocol(asyncio.DatagramProtocol):
     """UDP syslog receiver."""
 
-    def __init__(self, engine: DetectionEngine, pipeline: ResponsePipeline):
+    def __init__(
+        self,
+        engine: DetectionEngine,
+        pipeline: ResponsePipeline,
+        intake: Optional[RouterLogIntake] = None,
+    ):
         self.engine = engine
         self.pipeline = pipeline
+        self.intake = intake or RouterLogIntake("udp")
 
     def datagram_received(self, data: bytes, addr: tuple):
-        _ingest_line(self.engine, self.pipeline, data.decode(errors="replace").strip())
+        _ingest_line(self.engine, self.pipeline, data.decode(errors="replace").strip(), self.intake, "udp")
 
 
 # ── HTTP API (aiohttp) ─────────────────────────────────────────────
@@ -393,8 +433,19 @@ _PEER_PRINCIPAL = "ecosystem-peer"
 COMMAND_RECEIVER = web.AppKey("command_receiver", object)
 
 
-def create_api(db: Database, pipeline: ResponsePipeline, *, step_up_auth: Any = None) -> web.Application:
-    """Create the aiohttp web application with API routes, step-up auth, and policy controls."""
+def create_api(
+    db: Database,
+    pipeline: ResponsePipeline,
+    *,
+    step_up_auth: Any = None,
+    engine: Optional[DetectionEngine] = None,
+    intake: Optional[RouterLogIntake] = None,
+) -> web.Application:
+    """Create the aiohttp web application with API routes, step-up auth, and policy controls.
+
+    Pass the ``engine`` and ``intake`` that the direct log input uses, so router logs
+    from the Hub add to the same counts and a line that arrives both ways counts once.
+    """
     from .ecosystem_bridge import (
         _ensure_ecosystem_paths,
         get_step_up_auth,
@@ -408,6 +459,8 @@ def create_api(db: Database, pipeline: ResponsePipeline, *, step_up_auth: Any = 
     nonce_store = NonceStore(ttl_seconds=600)
     step_up = step_up_auth or get_step_up_auth()
     policy_engine = pipeline.policy_engine
+    engine = engine or DetectionEngine(db)
+    intake = intake or RouterLogIntake("off")
     # Non-empty once the legacy-authenticator warning has been logged for this app.
     _legacy_bootstrap_warned: list[bool] = []
 
@@ -431,6 +484,20 @@ def create_api(db: Database, pipeline: ResponsePipeline, *, step_up_auth: Any = 
             body=body if body else None,
             nonce_store=nonce_store,
         )
+
+    def _is_signed_event(event: dict[str, Any]) -> bool:
+        """True for a recent event that carries its own signature.
+
+        That is how the Hub's event bus delivers: it signs the event, not the request.
+        A signed event could be sent again, so accept one only where that is harmless.
+        """
+        try:
+            from ecosystem_client.contracts import verify_event_envelope
+
+            recent = abs(time.time() - float(event["timestamp"])) <= MAX_EVENT_AGE_SECONDS
+            return recent and verify_event_envelope(event, get_ecosystem_secret())
+        except Exception:
+            return False
 
     def _require_shared_secret() -> None:
         """Answer 503 when sign-ins cannot be signed or checked.
@@ -502,6 +569,7 @@ def create_api(db: Database, pipeline: ResponsePipeline, *, step_up_auth: Any = 
             "honeypot_events_24h": honeypot_events_24h,
             "pending_approvals": len(pending_approvals),
             "policy": policy_engine.export_state(),
+            "router_logs": intake.status(),
             "timestamp": datetime.utcnow().isoformat(),
         })
 
@@ -922,18 +990,29 @@ def create_api(db: Database, pipeline: ResponsePipeline, *, step_up_auth: Any = 
         that an unauthenticated local process or test run cannot freeze the live
         daemon. Resume is intentionally NOT auto-applied — leaving Freeze requires
         operator step-up via /api/policy/resume.
+
+        Router logs may instead be signed as an event, which is how the Hub's bus
+        delivers them. Sending such an event again does nothing: its batch is known.
         """
         body = await _read_json_optional(request)
         # A malicious page could POST {"type":"policy.freeze"} to this loopback
         # route; reject cross-site browser requests first.
         if _is_cross_site_browser(request):
             return web.json_response({"detail": "Cross-site request rejected"}, status=403)
-        if not _verify_hmac_peer(request, body):
+        etype = str(body.get("type") or body.get("event_type") or "")
+        if not _verify_hmac_peer(request, body) and not (etype == ROUTER_LOG_EVENT and _is_signed_event(body)):
             return web.json_response(
                 {"detail": "Signed ecosystem peer authentication required for mesh events"},
                 status=401,
             )
-        etype = str(body.get("type") or body.get("event_type") or "")
+        if etype == ROUTER_LOG_EVENT:
+            try:
+                batch_id, lines = read_batch(body.get("data"))
+            except ValueError as exc:
+                return web.json_response({"detail": str(exc)}, status=400)
+            if intake.is_new_batch(batch_id):
+                _ingest_lines(engine, pipeline, lines, intake, FEED_SOURCE)
+            return web.json_response({"status": "ok"})
         data = body.get("data") if isinstance(body.get("data"), dict) else body
         if etype in ("policy.freeze", "ecosystem.freeze", "containment.freeze"):
             policy_engine.freeze(
@@ -1289,20 +1368,32 @@ async def run_daemon():
 
     if syslog_mode == "file":
         syslog_path = config.get("syslog_path", "/var/log/syslog")
-        handler = SyslogFileHandler(engine, pipeline, loop)
+        intake = RouterLogIntake("file", path=str(syslog_path))
+        handler = SyslogFileHandler(engine, pipeline, loop, intake)
         handler.set_file(syslog_path)
         observer = Observer()
         watch_dir = str(Path(syslog_path).parent)
         observer.schedule(handler, watch_dir, recursive=False)
-        observer.start()
-        logger.info("Watching syslog file: %s", syslog_path)
+        try:
+            observer.start()
+            logger.info("Watching syslog file: %s", syslog_path)
+        except OSError as exc:
+            # For example, the folder does not exist. The rest of the daemon does not need it.
+            observer = None
+            logger.warning(
+                "Cannot watch the syslog file %s (%s). Router logs from AegisSIEM still arrive through the Hub.",
+                syslog_path, exc,
+            )
     elif syslog_mode == "udp":
         udp_port = config.get("syslog_udp_port", 514)
+        intake = RouterLogIntake("udp", port=udp_port)
         transport, protocol = await loop.create_datagram_endpoint(
-            lambda: SyslogUDPProtocol(engine, pipeline),
+            lambda: SyslogUDPProtocol(engine, pipeline, intake),
             local_addr=("0.0.0.0", udp_port),
         )
         logger.info("Listening for UDP syslog on port %d", udp_port)
+    else:
+        intake = RouterLogIntake("off")
 
     # 5-6. Start background tasks
     auto_block_task = asyncio.create_task(pipeline.auto_block_loop())
@@ -1320,7 +1411,7 @@ async def run_daemon():
     api_host = resolve_api_host(config)
     _abort_if_already_serving(api_port)
     ensure_shared_secret()
-    app = create_api(db, pipeline)
+    app = create_api(db, pipeline, engine=engine, intake=intake)
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, api_host, api_port).start()

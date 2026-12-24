@@ -194,11 +194,38 @@ function renderStatus(data) {
     document.getElementById('stat-pending-approvals').textContent = data.pending_approvals != null ? data.pending_approvals : '--';
 }
 
-function renderThreats(threats) {
+function sourceName(source) {
+    return { aegissiem: 'AegisSIEM', udp: 'the network (UDP)', file: 'the log file' }[source] || source;
+}
+
+// Say what has been checked, so an empty list is not mistaken for "all clear".
+function routerLogStatus(logs) {
+    if (logs.last_received_at) {
+        var text = 'Last router log line received ' + timeAgo(logs.last_received_at) + ' from ' + sourceName(logs.last_received_from) + '.';
+        if (logs.last_received_from === 'aegissiem') {
+            text += ' AegisSIEM sends security events only, so quiet times are normal.';
+        }
+        return text;
+    }
+    var parts = ['No router logs received yet. The daemon started ' + timeAgo(logs.since) + '.'];
+    if (logs.unreadable_lines) {
+        parts.push('Lines received that are not in a known log format: ' + logs.unreadable_lines + '.');
+    }
+    if (logs.source === 'file') {
+        parts.push(logs.available ? 'Following ' + logs.path + '.' : 'The log file ' + logs.path + ' does not exist.');
+    } else if (logs.source === 'udp') {
+        parts.push('Listening on UDP port ' + logs.port + '.');
+    }
+    parts.push('If you use AegisSIEM with the ecosystem Hub, its security events arrive here by themselves.');
+    return parts.join(' ');
+}
+
+function renderThreats(threats, logs) {
+    document.getElementById('router-log-status').textContent = routerLogStatus(logs);
     var tbody = document.querySelector('#threats-table tbody');
     clearChildren(tbody);
     if (!threats || threats.length === 0) {
-        tbody.appendChild(emptyRow(8, 'No threats detected'));
+        tbody.appendChild(emptyRow(8, logs.last_received_at ? 'No threats detected' : 'No router logs received yet, so nothing has been checked'));
         return;
     }
     threats.forEach(function(t) {
@@ -613,7 +640,7 @@ async function refreshAll() {
 
         setConnected(true);
         renderStatus(results[0]);
-        renderThreats(results[1]);
+        renderThreats(results[1], results[0].router_logs);
         renderBlocked(results[2]);
         if (geoipChanges === geoipChangesBefore) renderGeoipSetting(results[7]);
         renderProfiles(results[3]);

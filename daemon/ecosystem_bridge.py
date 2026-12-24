@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
+from .router_logs import ROUTER_LOG_EVENT
+
 logger = logging.getLogger(__name__)
 
 _active_hub: Any = None
@@ -232,6 +234,7 @@ async def start_daemon_hub(api_port: int) -> Any:
         role=os.environ.get("ECOSYSTEM_HUB_ROLE", "join"),
         health_endpoint="/api/status",
         capabilities=build_cyber_agents_capabilities(),
+        subscriptions=[ROUTER_LOG_EVENT],
     )
     try:
         mode = await hub.start()

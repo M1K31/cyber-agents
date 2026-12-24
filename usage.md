@@ -48,9 +48,11 @@ You can also give the address of a single interface. The daemon then listens on 
 
 The UDP syslog listener and the honeypots are not affected: routers and scanners must be able to reach them, so they always listen on all interfaces.
 
-### Syslog Input
+### Router Logs
 
-Set in `~/.aegissiem-daemon/config.yml`:
+**With AegisSIEM and the ecosystem Hub, there is nothing to set up.** While all three are running, AegisSIEM sends the security events in your router's logs here through the Hub: sign-ins to the router (failed, blocked by captcha, and successful), Wi-Fi deauthentication and DNS rebinding.
+
+**Without AegisSIEM**, let the daemon read the logs itself. Set this in `~/.aegissiem-daemon/config.yml` and restart the daemon:
 
 ```yaml
 syslog_mode: file                # "file" (default) or "udp"
@@ -59,6 +61,10 @@ syslog_udp_port: 514             # udp mode: the port your router sends to
 ```
 
 In file mode the daemon reads lines added after it starts, and keeps following the log when it is rotated or truncated.
+
+You can use both. An event that arrives directly and from AegisSIEM within an hour counts once.
+
+The dashboard shows above the **Threats** table when the last log line arrived and where it came from. If it says that no router logs have been received yet, an empty table does not mean that all is clear. This starts again each time the daemon restarts. AegisSIEM sends security events only, so on a quiet network it can take a while for the first one to arrive. The same details are under `router_logs` in `/api/status`.
 
 ### GeoIP Lookups (Optional)
 
@@ -96,6 +102,7 @@ The daemon hosts a real-time SOC triage dashboard on port **8088**:
 - **Apple HIG Web Components**:
   - `<ecosystem-policy-bar>`: Displays current policy posture (`normal`, `incident`, `emergency`, `survival`, `freeze`).
   - `<ecosystem-override-modal>`: Allows authenticated administrators to request situational exceptions or temporary policy bypasses.
+- **Router Log Status**: Shows when the last router log line arrived and where it came from, or that none has arrived yet.
 - **GeoIP Lookups Switch**: Turns ip-api.com lookups for attacker profiles on or off. Off by default; needs a 6-digit code to change.
 - **Two-Factor Step-Up Authentication**:
   - Click **Setup 2FA** to generate a local RFC 6238 TOTP seed.
