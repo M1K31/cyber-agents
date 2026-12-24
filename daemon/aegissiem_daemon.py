@@ -102,16 +102,18 @@ def save_geoip_lookup(enabled: bool, path: Path) -> None:
     survive. Raises ValueError, changing nothing, if that cannot be done safely.
     """
     path = Path(os.path.realpath(path))
-    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    # Decode the bytes directly: text mode would rewrite Windows line endings.
+    text = path.read_bytes().decode("utf-8") if path.exists() else ""
+    newline = "\r\n" if "\r\n" in text else "\n"
     value = "true" if enabled else "false"
 
     def _set_value(match: re.Match) -> str:
         comment = match["comment"]
         return f"geoip_lookup: {value}" + (f"  {comment}" if comment else "")
 
-    updated, found = re.subn(r"(?m)^geoip_lookup[ \t]*:[^#\n]*(?P<comment>#.*)?$", _set_value, text)
+    updated, found = re.subn(r"(?m)^geoip_lookup[ \t]*:[^#\r\n]*(?P<comment>#[^\r\n]*)?(?=\r?$)", _set_value, text)
     if not found:
-        updated = text + ("\n" if text and not text.endswith("\n") else "") + f"geoip_lookup: {value}\n"
+        updated = text + (newline if text and not text.endswith("\n") else "") + f"geoip_lookup: {value}{newline}"
 
     try:
         before = yaml.safe_load(text) or {}
@@ -126,7 +128,7 @@ def save_geoip_lookup(enabled: bool, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".config-")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
             f.write(updated)
         if path.exists():
             os.chmod(tmp, path.stat().st_mode & 0o7777)

@@ -132,13 +132,17 @@ def test_nothing_changes_when_the_file_cannot_be_saved(eco_env):
         ("geoip_lookup: false  # privacy\napi_port: 8088\n", "geoip_lookup: true  # privacy\napi_port: 8088\n"),
         ("# geoip_lookup: false\n", "# geoip_lookup: false\ngeoip_lookup: true\n"),
         ("other:\n  geoip_lookup: false\n", "other:\n  geoip_lookup: false\ngeoip_lookup: true\n"),
+        # Windows line endings, replacing the line and adding it
+        ("a: 1\r\ngeoip_lookup: false\r\nb: 2\r\n", "a: 1\r\ngeoip_lookup: true\r\nb: 2\r\n"),
+        ("geoip_lookup: false  # why\r\nb: 2\r\n", "geoip_lookup: true  # why\r\nb: 2\r\n"),
+        ("a: 1\r\nb: 2", "a: 1\r\nb: 2\r\ngeoip_lookup: true\r\n"),
     ],
 )
 def test_saving_changes_only_its_own_line(tmp_path, before, after):
     path = tmp_path / "config.yml"
-    path.write_text(before)
+    path.write_bytes(before.encode())  # bytes, as text mode hides line endings
     save_geoip_lookup(True, path)
-    assert path.read_text() == after
+    assert path.read_bytes() == after.encode()
 
 
 def test_saving_keeps_permissions_and_symlinks(tmp_path):

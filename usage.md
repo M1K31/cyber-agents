@@ -72,7 +72,7 @@ geoip_lookup: true
 
 Or set `AEGISSIEM_GEOIP_LOOKUP=1` in the environment, which takes priority over the file and locks the dashboard switch. Each attacking public IP address is then sent to ip-api.com over unencrypted HTTP, because its free tier has no HTTPS. See section 3 of [`PRIVACY.md`](PRIVACY.md).
 
-To turn lookups off, use the same switch. If the environment variable is set, remove it or set it to `0`, then restart the daemon.
+To turn lookups off, use the same switch. If the environment variable is set, set it to `0` and restart the daemon. If you remove it instead, first set `geoip_lookup: false` in `config.yml`, because the daemon then goes by that file.
 
 ### Stopping the Service
 ```bash

@@ -397,6 +397,8 @@ var geoipChanges = 0;
 var geoipSaving = false;
 
 function renderGeoipSetting(setting) {
+    // Clear a message about being locked or unreachable once that is over.
+    var messageIsStale = geoipSetting === null || geoipSetting.locked_by_env;
     geoipSetting = setting;
     var button = document.getElementById('geoip-switch');
     button.setAttribute('aria-checked', String(setting.enabled));
@@ -404,6 +406,24 @@ function renderGeoipSetting(setting) {
     document.getElementById('geoip-state').textContent = setting.enabled ? 'On' : 'Off';
     if (setting.locked_by_env) {
         setGeoipMessage("Set by AEGISSIEM_GEOIP_LOOKUP in the daemon's environment. Change it there.");
+    } else if (messageIsStale) {
+        setGeoipMessage('');
+    }
+}
+
+// The request may have been applied even though no answer arrived, so read the
+// setting back. If that fails too, the switch stays off limits until a poll works.
+async function recheckGeoipSetting() {
+    geoipChanges++;
+    try {
+        renderGeoipSetting(await apiGet('/api/settings/geoip'));
+        setGeoipMessage('The connection dropped before the change was confirmed. The switch shows the current setting.', true);
+        refreshAll();
+    } catch (_) {
+        geoipSetting = null;
+        document.getElementById('geoip-switch').disabled = true;
+        document.getElementById('geoip-state').textContent = '--';
+        setGeoipMessage('The connection dropped, so the change may or may not have been saved. The switch will show the current setting once the daemon can be reached.', true);
     }
 }
 
@@ -433,6 +453,9 @@ async function actionToggleGeoip() {
             code.value = '';
             code.focus();
             setGeoipMessage('Not changed. That code was not accepted. Enter a new 6-digit code, then use the switch again. If you have not set up two-factor sign-in yet, use Setup 2FA first.', true);
+        } else if (err.status === undefined) {
+            code.value = '';  // it may have been used
+            await recheckGeoipSetting();
         } else {
             setGeoipMessage('Not changed. ' + err.message, true);
         }
