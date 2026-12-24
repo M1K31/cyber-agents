@@ -191,16 +191,21 @@ def _ingest_line(
     if not line.strip():
         return
     event = parse_line(line)
-    intake.record(source, readable=event is not None)
     if event is None:
+        intake.record(source, readable=False)
         return
     event.router = router or event.router
     is_new = intake.is_new(event, source)
     if is_new:
-        engine.db.insert_log_event(event)
+        try:
+            engine.db.insert_log_event(event)
+        except Exception:
+            intake.forget(event, source)
+            raise
+    intake.record(source, readable=True)
     # A copy is still checked: the first one may have been forged to hide this one.
     for threat in engine.process_event(event, source, is_new=is_new):
-        if intake.is_new(event, source, threat.threat_type):
+        if intake.is_new_threat(event, threat.threat_type, source):
             asyncio.ensure_future(pipeline.handle_threat(threat))
 
 
@@ -210,14 +215,20 @@ def _ingest_lines(
     lines: list[tuple[str, str]],
     intake: RouterLogIntake,
     source: str,
-) -> None:
-    """Ingest ``(line, router)`` pairs in order; one that fails does not stop the rest."""
-    for line, router in lines:
+) -> list[int]:
+    """Ingest ``(line, router)`` pairs in order; one that fails does not stop the rest.
+
+    Returns the positions of the lines that could not be stored.
+    """
+    failed = []
+    for position, (line, router) in enumerate(lines):
         try:
             _ingest_line(engine, pipeline, line, intake, source, router)
         except Exception:
             # The line itself may hold private data, so it is not logged.
             logger.exception("Could not process a syslog line")
+            failed.append(position)
+    return failed
 
 
 class SyslogFileHandler(FileSystemEventHandler):
@@ -1014,8 +1025,12 @@ def create_api(
                 batch_id, lines = read_batch(body.get("data"))
             except ValueError as exc:
                 return web.json_response({"detail": str(exc)}, status=400)
-            if intake.is_new_batch(batch_id):
-                _ingest_lines(engine, pipeline, lines, intake, FEED_SOURCE)
+            todo = intake.unfinished_lines(batch_id, len(lines))
+            failed = _ingest_lines(engine, pipeline, [lines[i] for i in todo], intake, FEED_SOURCE)
+            intake.finish_batch(batch_id, [todo[i] for i in failed])
+            if failed:
+                # The Hub then sends the batch again, and only these lines are processed.
+                return web.json_response({"detail": f"{len(failed)} lines could not be stored"}, status=503)
             return web.json_response({"status": "ok"})
         data = body.get("data") if isinstance(body.get("data"), dict) else body
         if etype in ("policy.freeze", "ecosystem.freeze", "containment.freeze"):
@@ -1384,6 +1399,7 @@ async def run_daemon():
         except OSError as exc:
             # For example, the folder does not exist. The rest of the daemon does not need it.
             observer = None
+            intake.watching = False
             logger.warning(
                 "Cannot watch the syslog file %s (%s). Router logs from AegisSIEM still arrive through the Hub.",
                 syslog_path, exc,

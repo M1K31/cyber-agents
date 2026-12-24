@@ -239,18 +239,44 @@ def test_one_unreadable_line_does_not_stop_the_rest(run):
     run(scenario)
 
 
-def test_one_line_that_cannot_be_stored_does_not_stop_the_rest(run, monkeypatch):
+@pytest.mark.parametrize("direct_copy_first", [True, False])
+def test_a_line_that_cannot_be_stored_is_taken_from_the_retry(run, monkeypatch, direct_copy_first):
     async def scenario(w):
-        store = w.db.insert_log_event
+        lines = [_line(1), _line(2), _line(3)]
+        if direct_copy_first:
+            w.direct(_line(1))
+        store, broken = w.db.insert_log_event, [True]
 
         def failing(event):
-            if event.raw_line == _line(1):
+            if broken[0] and event.raw_line == _line(2):
                 raise RuntimeError("disk full")
             return store(event)
 
         monkeypatch.setattr(w.db, "insert_log_event", failing)
-        await w.feed([_line(1), _line(2)])
-        assert w.stored == [_line(2)]
+        event = _from_hub(_data(lines))
+        assert (await w.post(event))[0] == 503
+        assert w.stored == [_line(1), _line(3)]
+        assert (await w.post(event))[0] == 503
+        broken[0] = False
+        assert (await w.post(event))[0] == 200
+        assert (await w.post(event))[0] == 200
+        assert w.stored == [_line(1), _line(3), _line(2)]
+        w.direct(*lines[1 if direct_copy_first else 0:])
+        assert len(w.stored) == 3
+        assert w.db.get_profile_by_ip(IP).total_attempts == 3
+
+    run(scenario)
+
+
+def test_an_attack_is_reported_even_if_the_profile_cannot_be_saved(run, monkeypatch):
+    async def scenario(w):
+        def failing(profile):
+            raise RuntimeError("disk full")
+
+        monkeypatch.setattr(w.db, "upsert_profile", failing)
+        await w.feed([_line(s) for s in range(5)])
+        assert [t.threat_type for t in w.threats] == ["brute_force_burst"]
+        assert len(w.stored) == 5
 
     run(scenario)
 
@@ -327,6 +353,51 @@ def test_a_forged_line_with_a_later_time_does_not_hide_an_attack(run):
     run(scenario)
 
 
+def _deauth(second: int, *, minute: int = 55, mac: str = "AA:BB:CC:DD:EE:FF") -> str:
+    return (f"Mar  4 03:{minute:02d}:{second:02d} wlceventd: wlceventd_proc_event(527): eth7: "
+            f"Deauth_ind {mac}, status: 0, reason: Unspecified reason (1), rssi:0")
+
+
+@pytest.mark.parametrize("make_line, count, kind", [(_deauth, 20, "deauth_flood"), (_line, 5, "brute_force_burst")])
+def test_sources_that_notice_an_attack_on_different_lines_raise_one_threat(run, make_line, count, kind):
+    async def scenario(w):
+        lines = [make_line(s) for s in range(count + 1)]
+        w.direct(*lines[1:])  # the first datagram was lost
+        await w.feed(lines[::-1][1:])
+        assert [t.threat_type for t in w.threats] == [kind]
+
+    run(scenario)
+
+
+def test_separate_attacks_seen_by_one_source_each_are_both_reported(run):
+    async def scenario(w):
+        w.direct(*[_deauth(s, minute=10) for s in range(20)])
+        await w.feed([_deauth(s, minute=30) for s in range(20)], batch_id="later")
+        await w.feed([_deauth(s, minute=10, mac="AA:BB:CC:00:00:01") for s in range(20)], batch_id="other device")
+        assert [t.threat_type for t in w.threats] == ["deauth_flood"] * 3
+
+    run(scenario)
+
+
+def test_repeated_floods_seen_by_both_sources_are_reported_once_each(run):
+    async def scenario(w):
+        lines = [_deauth(s) for s in range(40)]
+        w.direct(*lines)
+        await w.feed(lines)
+        assert [t.threat_type for t in w.threats] == ["deauth_flood"] * 2
+
+    run(scenario)
+
+
+def test_an_expired_count_does_not_hide_a_new_line():
+    now = [0.0]
+    intake = RouterLogIntake("off", clock=lambda: now[0])
+    event = daemon_mod.parse_line(_line())
+    assert [intake.is_new(event, "udp") for _ in range(5)] == [True] * 5
+    now[0] = 2 * 3600.0
+    assert intake.is_new(event, "aegissiem") is True
+
+
 def test_old_lines_are_forgotten():
     now = [0.0]
     intake = RouterLogIntake("off", clock=lambda: now[0])
@@ -343,8 +414,9 @@ def test_memory_for_lines_and_batches_is_limited(monkeypatch):
     intake = RouterLogIntake("off")
     for n in range(50):
         intake.is_new(daemon_mod.parse_line(_line(n)), "udp")
-        assert intake.is_new_batch(str(n)) is True
-    assert intake.is_new_batch("49") is False
+        assert intake.unfinished_lines(str(n), 2) == [0, 1]
+        intake.finish_batch(str(n), failed=[])
+    assert intake.unfinished_lines("49", 2) == []
     assert len(intake._lines) <= 10 and len(intake._batches) <= 10
 
 
@@ -391,6 +463,8 @@ def test_status_says_whether_the_log_file_exists(tmp_path):
     assert intake.status()["available"] is False
     log.write_text("")
     assert intake.status()["available"] is True
+    intake.watching = False  # the system refused to watch the folder
+    assert intake.status()["available"] is False
 
 
 def test_the_file_source_is_counted(tmp_path):
@@ -441,11 +515,12 @@ def test_a_daemon_without_a_log_file_starts_and_takes_the_feed(eco_env, monkeypa
 
     for name in ("AEGISSIEM_PORT", "ASUSGUARD_PORT", "AEGISSIEM_API_HOST", "ECOSYSTEM_MODE", "ECOSYSTEM_BIND_HOST"):
         monkeypatch.delenv(name, raising=False)
-    log = eco_env / ("." if can_watch else "missing") / "syslog"
+    log = eco_env / "syslog"
     if not can_watch:
+        log.write_text("")
         class Observer(daemon_mod.Observer().__class__):
-            def start(self):  # what Linux and Windows do when the folder is missing
-                raise FileNotFoundError(2, "No such file or directory")
+            def start(self):  # as when the folder is missing on Linux or Windows, or may not be read
+                raise PermissionError(13, "Permission denied")
 
         monkeypatch.setattr(daemon_mod, "Observer", Observer)
 

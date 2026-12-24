@@ -7,7 +7,7 @@ Someone who uses both gets most security events twice, so each is counted once.
 from __future__ import annotations
 
 import time
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -26,6 +26,12 @@ MAX_NAME_LENGTH = 200
 DUPLICATE_WINDOW_SECONDS = 3600
 MAX_REMEMBERED_LINES = 20_000
 MAX_REMEMBERED_BATCHES = 5_000
+MAX_REMEMBERED_THREATS = 1_000
+
+# Sources can notice one attack on different lines, for example when one of them
+# missed a line. Seconds by which those lines may be apart, from how long the
+# detectors look back. Other threats show in a single line, the same for all.
+SAME_ATTACK_SECONDS = {"deauth_flood": 60, "brute_force_burst": 3600, "brute_force_slow": 86_400}
 
 
 def read_batch(data: Any) -> tuple[str, list[tuple[str, str]]]:
@@ -77,9 +83,14 @@ class RouterLogIntake:
         self._last_received_from: Optional[str] = None
         self._received = 0
         self._unreadable = 0
-        # line -> [time of the last copy, copies from each source], least recent first
+        # False when the system refused to watch the log file
+        self.watching = True
+        # line -> (time of the last copy, copies from each source), least recent first
         self._lines: OrderedDict[tuple, tuple[float, Counter]] = OrderedDict()
-        self._batches: OrderedDict[str, None] = OrderedDict()
+        # batch -> positions of the lines still to process
+        self._batches: OrderedDict[str, list[int]] = OrderedDict()
+        # (threat type and target, time, sources that reported it)
+        self._threats: deque[tuple[tuple, datetime, set[str]]] = deque(maxlen=MAX_REMEMBERED_THREATS)
 
     def record(self, source: str, *, readable: bool) -> None:
         """Note that a line arrived from ``source``."""
@@ -90,10 +101,8 @@ class RouterLogIntake:
         self._last_received_at = datetime.now(timezone.utc)
         self._last_received_from = source
 
-    def is_new(self, event: LogEvent, source: str, threat_type: str = "") -> bool:
+    def is_new(self, event: LogEvent, source: str) -> bool:
         """False when ``event`` is another source's copy of a line already counted.
-
-        With a ``threat_type``, the same for the threat that the line revealed.
 
         Equal lines from one source are separate events, such as several login
         attempts in the same second. So a copy is new only if its source has now
@@ -102,9 +111,10 @@ class RouterLogIntake:
         if event.event_type == EventType.OTHER:
             return True  # AegisSIEM sends security events only
         now = self._clock()
-        # Without the router's name, which only one of the copies may carry.
-        key = (event.timestamp, event.source, event.message, threat_type)
-        _, copies = self._lines.pop(key, (now, Counter()))
+        key = self._line_key(event)
+        last_copy, copies = self._lines.pop(key, (now, Counter()))
+        if last_copy < now - DUPLICATE_WINDOW_SECONDS:
+            copies = Counter()
         already_counted = max(copies.values(), default=0)
         copies[source] += 1
         self._lines[key] = (now, copies)
@@ -114,14 +124,42 @@ class RouterLogIntake:
             self._lines.popitem(last=False)
         return copies[source] > already_counted
 
-    def is_new_batch(self, batch_id: str) -> bool:
-        """Remember ``batch_id``; False when it was seen before (the Hub retries deliveries)."""
-        if batch_id in self._batches:
-            return False
-        self._batches[batch_id] = None
-        if len(self._batches) > MAX_REMEMBERED_BATCHES:
-            self._batches.popitem(last=False)
+    def forget(self, event: LogEvent, source: str) -> None:
+        """Take back ``is_new`` for a line that could not be stored and may come again."""
+        if remembered := self._lines.get(self._line_key(event)):
+            remembered[1][source] -= 1
+
+    @staticmethod
+    def _line_key(event: LogEvent) -> tuple:
+        # Without the router's name, which only one of the copies may carry.
+        return event.timestamp, event.source, event.message
+
+    def is_new_threat(self, event: LogEvent, threat_type: str, source: str) -> bool:
+        """False when another source already reported the attack that ``event`` revealed."""
+        attack = (threat_type, event.source_ip or event.mac_address or event.message)
+        for known, seen_at, sources in self._threats:
+            apart = abs((event.timestamp - seen_at).total_seconds())
+            if known == attack and source not in sources and apart <= SAME_ATTACK_SECONDS.get(threat_type, 0):
+                sources.add(source)
+                return False
+        self._threats.append((attack, event.timestamp, {source}))
         return True
+
+    def unfinished_lines(self, batch_id: str, count: int) -> list[int]:
+        """Positions of the lines to process in a batch of ``count`` lines.
+
+        That is all of them the first time. The Hub retries deliveries, so a batch
+        can come again: then it is only the lines that failed, usually none.
+        """
+        if batch_id not in self._batches:
+            self._batches[batch_id] = list(range(count))
+            if len(self._batches) > MAX_REMEMBERED_BATCHES:
+                self._batches.popitem(last=False)
+        return [position for position in self._batches[batch_id] if position < count]
+
+    def finish_batch(self, batch_id: str, failed: list[int]) -> None:
+        """Remember which lines of a batch still have to be processed."""
+        self._batches[batch_id] = failed
 
     def status(self) -> dict[str, Any]:
         """What the API reports. Times are in UTC and say so."""
@@ -130,7 +168,7 @@ class RouterLogIntake:
             "source": self.source,
             "path": self.path,
             "port": self.port,
-            "available": Path(self.path).is_file() if self.path else self.source == "udp",
+            "available": self.watching and (Path(self.path).is_file() if self.path else self.source == "udp"),
             "since": self._since.isoformat(),
             "last_received_at": last.isoformat() if last else None,
             "last_received_from": self._last_received_from,

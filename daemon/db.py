@@ -147,20 +147,21 @@ class Database:
     # ── Log Events ──────────────────────────────────────────────────
 
     def insert_log_event(self, event: LogEvent) -> int:
-        cur = self.conn.execute(
-            """INSERT INTO log_events (timestamp, source, message, event_type, source_ip, mac_address, raw_line)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (
-                event.timestamp.isoformat(),
-                event.source,
-                event.message,
-                event.event_type.value,
-                event.source_ip,
-                event.mac_address,
-                event.raw_line,
-            ),
-        )
-        self.conn.commit()
+        # Undone as a whole if it fails, so that trying again does not store it twice.
+        with self.conn:
+            cur = self.conn.execute(
+                """INSERT INTO log_events (timestamp, source, message, event_type, source_ip, mac_address, raw_line)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    event.timestamp.isoformat(),
+                    event.source,
+                    event.message,
+                    event.event_type.value,
+                    event.source_ip,
+                    event.mac_address,
+                    event.raw_line,
+                ),
+            )
         self._trim_log_ring()
         return cur.lastrowid  # type: ignore[return-value]
 

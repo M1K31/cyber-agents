@@ -283,7 +283,11 @@ class DetectionEngine:
             EventType.CAPTCHA_ERROR,
             EventType.LOGIN_SUCCESS,
         ):
-            self._update_profile(event)
+            try:
+                self._update_profile(event)
+            except Exception:
+                # Still report the threat. The event may hold private data, so it is not logged.
+                logger.exception("Could not update an attacker profile")
 
         return threats
 

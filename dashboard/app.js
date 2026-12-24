@@ -212,7 +212,7 @@ function routerLogStatus(logs) {
         parts.push('Lines received that are not in a known log format: ' + logs.unreadable_lines + '.');
     }
     if (logs.source === 'file') {
-        parts.push(logs.available ? 'Following ' + logs.path + '.' : 'The log file ' + logs.path + ' does not exist.');
+        parts.push(logs.available ? 'Following ' + logs.path + '.' : 'The log file ' + logs.path + ' is missing or cannot be watched.');
     } else if (logs.source === 'udp') {
         parts.push('Listening on UDP port ' + logs.port + '.');
     }
