@@ -3,10 +3,12 @@ from __future__ import annotations
 
 from datetime import datetime
 
+import time
+
 import pytest
 
 from daemon.models import EventType
-from daemon.syslog_parser import parse_line
+from daemon.syslog_parser import MAX_LINE_LENGTH, dns_rebind_name, parse_line
 
 IP = "45.227.253.13"
 MAC = "AA:BB:CC:DD:EE:FF"
@@ -104,3 +106,37 @@ def test_lines_exactly_as_the_router_sends_them(rest, kind, ip, mac):
     event = parse_line(f"<12>Mar  4 03:55:16 RT-AX88U-1234 {rest}\n", year=2026)
     assert (event.timestamp, event.router, event.event_type, event.source_ip, event.mac_address) == (
         AT, "RT-AX88U-1234", kind, ip, mac)
+
+
+_DEAUTH_START = "wlceventd: Deauth_ind AA:BB:CC:DD:EE:FF, status: 0, reason: "
+
+
+@pytest.mark.parametrize("text", [
+    "dnsmasq[1]: " + "DNS-rebind" * 6500,
+    "dnsmasq[1]: " + "DNS-rebind" * 3200 + ":" + " " * 32_000,
+    _DEAUTH_START + "x" + " " * 64_000 + "x",
+    _DEAUTH_START * 1000,
+])
+def test_a_long_hostile_line_does_not_hold_up_the_daemon(text):
+    started = time.perf_counter()
+    event = parse_line(f"Mar  4 03:55:10 {text}")
+    dns_rebind_name(event.message)
+    assert time.perf_counter() - started < 0.1
+    assert len(event.raw_line) == MAX_LINE_LENGTH
+
+
+def test_the_start_of_a_line_that_is_too_long_is_still_read():
+    line = "Mar  4 03:55:10 RT-AX88U HTTPD: [LOGIN][https][Web] failed (45.227.253.13) "
+    event = parse_line("<13>" + line + "x" * 10_000)
+    assert (event.event_type, event.source_ip, event.router) == (EventType.LOGIN_FAIL, "45.227.253.13", "RT-AX88U")
+
+
+@pytest.mark.parametrize("message, name", [
+    ("possible DNS-rebind attack detected: nas.example", "nas.example"),
+    ("DNS rebind attack: NAS.Example. (blocked)", "nas.example"),
+    ("possible DNS-rebind attack detected", "possible DNS-rebind attack detected"),
+    ("possible DNS-rebind attack detected: ", "possible DNS-rebind attack detected: "),
+    ("from 10.0.0.1:53: DNS-rebind attack: nas.example", "nas.example"),
+])
+def test_the_name_in_a_dns_rebind_line(message, name):
+    assert dns_rebind_name(message) == name

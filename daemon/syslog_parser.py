@@ -10,6 +10,10 @@ from typing import Optional
 from .addresses import normalize_ip
 from .models import EventType, LogEvent
 
+# Routers send at most about 1000 characters. The rest of a longer line is cut off:
+# matching a hostile one of 64 KB took seconds, and nothing else runs meanwhile.
+MAX_LINE_LENGTH = 2048
+
 # ── Regex patterns ──────────────────────────────────────────────────
 
 _TIME = r"^(\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\s+"
@@ -29,7 +33,6 @@ DEAUTH_RE = re.compile(
 )
 
 DNS_REBIND_RE = re.compile(r"DNS[- ]rebind", re.IGNORECASE)
-DNS_REBIND_NAME_RE = re.compile(r"DNS[- ]rebind[^:]*:\s*(\S+)", re.IGNORECASE)
 
 
 def classify_event(message: str) -> tuple[EventType, Optional[str], Optional[str]]:
@@ -73,7 +76,7 @@ def parse_line(line: str, year: Optional[int] = None) -> Optional[LogEvent]:
     Returns:
         LogEvent or None if the line doesn't match the expected format.
     """
-    line = PRIORITY_RE.sub("", line.strip()).strip()
+    line = PRIORITY_RE.sub("", line.strip()).strip()[:MAX_LINE_LENGTH]
     if not line:
         return None
 
@@ -129,5 +132,6 @@ def parse_file(path: Path | str, year: Optional[int] = None) -> list[LogEvent]:
 
 def dns_rebind_name(message: str) -> str:
     """The name that a DNS rebind line reports, or the whole message if it names none."""
-    match = DNS_REBIND_NAME_RE.search(message)
-    return match.group(1).rstrip(".").lower() if match else message
+    match = DNS_REBIND_RE.search(message)
+    words = message[match.end():].partition(":")[2].split(maxsplit=1) if match else []
+    return words[0].rstrip(".").lower() if words else message
