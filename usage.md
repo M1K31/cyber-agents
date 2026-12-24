@@ -62,15 +62,17 @@ In file mode the daemon reads lines added after it starts, and keeps following t
 
 ### GeoIP Lookups (Optional)
 
-By default, attacker profiles are filled in from WHOIS and reverse DNS. To add city and network (ASN) details from ip-api.com, turn on GeoIP lookups and restart the daemon:
+By default, attacker profiles are filled in from WHOIS and reverse DNS. To add city and network (ASN) details from ip-api.com for attackers detected from then on, turn on GeoIP lookups in the dashboard: enter your 6-digit code at the top of the page, then use the **GeoIP lookups** switch under **Attacker Profiles**. It takes effect at once and is saved to `~/.aegissiem-daemon/config.yml`.
+
+You can also set it in that file yourself and restart the daemon:
 
 ```yaml
 geoip_lookup: true
 ```
 
-Or set `AEGISSIEM_GEOIP_LOOKUP=1` in the environment, which takes priority over the file. Each attacking public IP address is then sent to ip-api.com over unencrypted HTTP, because its free tier has no HTTPS. See section 3 of [`PRIVACY.md`](PRIVACY.md).
+Or set `AEGISSIEM_GEOIP_LOOKUP=1` in the environment, which takes priority over the file and locks the dashboard switch. Each attacking public IP address is then sent to ip-api.com over unencrypted HTTP, because its free tier has no HTTPS. See section 3 of [`PRIVACY.md`](PRIVACY.md).
 
-To turn lookups off, remove both settings or set `AEGISSIEM_GEOIP_LOOKUP=0`, then restart the daemon.
+To turn lookups off, use the same switch. If the environment variable is set, set it to `0` and restart the daemon. If you remove it instead, first set `geoip_lookup: false` in `config.yml`, because the daemon then goes by that file.
 
 ### Stopping the Service
 ```bash
@@ -94,6 +96,7 @@ The daemon hosts a real-time SOC triage dashboard on port **8088**:
 - **Apple HIG Web Components**:
   - `<ecosystem-policy-bar>`: Displays current policy posture (`normal`, `incident`, `emergency`, `survival`, `freeze`).
   - `<ecosystem-override-modal>`: Allows authenticated administrators to request situational exceptions or temporary policy bypasses.
+- **GeoIP Lookups Switch**: Turns ip-api.com lookups for attacker profiles on or off. Off by default; needs a 6-digit code to change.
 - **Two-Factor Step-Up Authentication**:
   - Click **Setup 2FA** to generate a local RFC 6238 TOTP seed.
   - Enter 6-digit TOTP code in the top header to authorize privileged action classes (`contain`, `remediate`, `system_change`).

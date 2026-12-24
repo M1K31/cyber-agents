@@ -24,8 +24,8 @@ Cyber Agents includes **no** telemetry beacons, analytics SDKs, or third-party t
 5. **GeoIP Lookups (optional, off by default)**: The daemon can also ask the third-party service **ip-api.com** for the country, city and network owner of an attacking public IP address.
    - **What is sent**: that IP address. As with any web request, ip-api.com also sees your own public IP address. No log lines, account names or other data are sent.
    - **How it is sent**: over plain, unencrypted HTTP, because the service's free tier does not offer HTTPS. Anyone on the network path can see which address was looked up.
-   - **How to turn it on**: set `geoip_lookup: true` in `~/.aegissiem-daemon/config.yml`, or `AEGISSIEM_GEOIP_LOOKUP=1` in the daemon's environment, then restart the daemon. The environment variable takes priority over the file.
-   - **How to turn it off**: remove both settings, or set `AEGISSIEM_GEOIP_LOOKUP=0`, then restart the daemon.
+   - **How to turn it on**: use the **GeoIP lookups** switch in the dashboard, which needs your 6-digit code. Or set `geoip_lookup: true` in `~/.aegissiem-daemon/config.yml`, or `AEGISSIEM_GEOIP_LOOKUP=1` in the daemon's environment, then restart the daemon. The environment variable takes priority over the file.
+   - **How to turn it off**: use the same switch, which takes effect at once. If `AEGISSIEM_GEOIP_LOOKUP` is set, the switch is locked: set the variable to `0` and restart the daemon. If you remove the variable instead, first set `geoip_lookup: false` in `config.yml`, because the daemon then goes by that file.
    - **Claude Code agents**: the Log Analyst agent is instructed to query ip-api.com only when you ask for a GeoIP lookup.
 6. **Dashboard and API Access**: The daemon's web dashboard and HTTP API accept connections only from the same computer unless you enable network access (see `usage.md`).
 

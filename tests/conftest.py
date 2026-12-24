@@ -16,6 +16,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from daemon import aegissiem_daemon
 from daemon.ecosystem_bridge import _ensure_ecosystem_paths, reset_policy_singletons
 
 HMAC_SECRET = "cyber-agents-phase3-test-secret-0123456789abcdef"
@@ -48,13 +49,15 @@ def _no_real_http(request, monkeypatch):
 
 @pytest.fixture
 def eco_env(tmp_path: Path, monkeypatch) -> Path:
-    """Isolated state dir, step-up store and HMAC secret; fresh policy singletons.
+    """Isolated state dir, config file, step-up store and HMAC secret; fresh policy singletons.
 
     Returns ``tmp_path`` so a test can place its database beside the state.
     """
     monkeypatch.setenv("CYBER_HARNESS_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("CYBER_HARNESS_STEP_UP_PATH", str(tmp_path / "step_up.json"))
     monkeypatch.setenv("ECOSYSTEM_HMAC_SECRET", HMAC_SECRET)
+    # The API can save settings; never let a test reach the user's own config.yml.
+    monkeypatch.setattr(aegissiem_daemon, "CONFIG_PATH", tmp_path / "config.yml")
     reset_policy_singletons()
     _ensure_ecosystem_paths()
     yield tmp_path
