@@ -30,11 +30,10 @@ import yaml
 import aiohttp
 from aiohttp import web
 try:
-    from watchdog.events import FileSystemEventHandler, FileModifiedEvent
+    from watchdog.events import FileSystemEventHandler
     from watchdog.observers import Observer
 except ImportError:  # pragma: no cover - optional when running UDP/API-only
     FileSystemEventHandler = object  # type: ignore[assignment,misc]
-    FileModifiedEvent = object  # type: ignore[assignment,misc]
     Observer = None  # type: ignore[assignment,misc]
 
 from .db import Database
@@ -57,6 +56,37 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
         return {}
     with open(path) as f:
         return yaml.safe_load(f) or {}
+
+
+def resolve_api_host(config: dict) -> str:
+    """Address the HTTP API listens on; loopback unless LAN access is opted in.
+
+    Order: AEGISSIEM_API_HOST, then ``api_host`` in config.yml, then the
+    ecosystem-wide setting (ECOSYSTEM_BIND_HOST, or ECOSYSTEM_MODE=lan for all
+    interfaces), then 127.0.0.1.
+    """
+    for value in (os.environ.get("AEGISSIEM_API_HOST"), config.get("api_host")):
+        host = str(value or "").strip()
+        if host:
+            return host
+    try:
+        from .ecosystem_bridge import _ensure_ecosystem_paths
+
+        _ensure_ecosystem_paths()
+        from ecosystem_client.topology import bind_host
+    except ImportError:
+        return "127.0.0.1"
+    return bind_host()
+
+
+def resolve_geoip_lookup(config: dict) -> bool:
+    """Whether attacker addresses may be sent to ip-api.com. Off unless opted in.
+
+    AEGISSIEM_GEOIP_LOOKUP wins over ``geoip_lookup`` in config.yml. Only a clear
+    yes turns it on, so a typo never starts sending addresses.
+    """
+    value = os.environ.get("AEGISSIEM_GEOIP_LOOKUP", "").strip() or config.get("geoip_lookup")
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
 
 
 def ensure_ollama(config: dict):
@@ -88,10 +118,26 @@ def write_threat_json(threats: list[dict], output_dir: Path = VAULT_THREAT_DIR):
     logger.info("Wrote threat data to %s", path)
 
 
-# ── Syslog File Watcher ────────────────────────────────────────────
+# ── Syslog input ───────────────────────────────────────────────────
+
+def _ingest_line(engine: DetectionEngine, pipeline: ResponsePipeline, line: str) -> None:
+    """Store one syslog line and respond to any threat it reveals.
+
+    Runs on the event-loop thread only: the SQLite connection belongs to it.
+    """
+    event = parse_line(line)
+    if event:
+        engine.db.insert_log_event(event)
+        for threat in engine.process_event(event):
+            asyncio.ensure_future(pipeline.handle_threat(threat))
+
 
 class SyslogFileHandler(FileSystemEventHandler):
-    """Watchdog handler that tails a syslog file for new lines."""
+    """Watchdog handler that tails a syslog file for new lines.
+
+    Watchdog calls it on the observer's own thread. That thread only reads the
+    file; the lines are handed to the event loop, which does all database work.
+    """
 
     def __init__(self, engine: DetectionEngine, pipeline: ResponsePipeline, loop: asyncio.AbstractEventLoop):
         super().__init__()
@@ -99,44 +145,66 @@ class SyslogFileHandler(FileSystemEventHandler):
         self.pipeline = pipeline
         self.loop = loop
         self._position: int = 0
+        self._file_id: Optional[tuple[int, int]] = None
         self._path: Optional[str] = None
 
     def set_file(self, path: str):
         self._path = path
         try:
-            self._position = Path(path).stat().st_size
+            stat = Path(path).stat()
         except OSError:
-            self._position = 0
+            self._position, self._file_id = 0, None
+        else:
+            self._position, self._file_id = stat.st_size, (stat.st_dev, stat.st_ino)
 
     def on_modified(self, event):
-        if not isinstance(event, FileModifiedEvent):
+        self._on_change(event, event.src_path)
+
+    def on_created(self, event):
+        self._on_change(event, event.src_path)
+
+    def on_moved(self, event):
+        self._on_change(event, event.dest_path)
+
+    def _on_change(self, event, changed_path):
+        # Only the log's own folder is watched, so the name identifies the file.
+        # Full paths can differ: macOS reports /var/log as /private/var/log.
+        if event.is_directory or not self._path:
             return
-        if self._path and event.src_path == self._path:
+        if os.path.basename(os.fsdecode(changed_path)) == os.path.basename(self._path):
             self._read_new_lines()
 
     def _read_new_lines(self):
-        if not self._path:
-            return
         try:
-            with open(self._path, "r") as f:
+            with open(self._path, "rb") as f:
+                stat = os.fstat(f.fileno())
+                file_id = (stat.st_dev, stat.st_ino)
+                # Rotated (a different file) or truncated (shorter than what was
+                # already read): start again from the top.
+                if file_id != self._file_id or stat.st_size < self._position:
+                    self._position = 0
+                self._file_id = file_id
                 f.seek(self._position)
-                new_lines = f.readlines()
-                self._position = f.tell()
+                data = f.read()
         except OSError:
             return
 
-        for line in new_lines:
-            event = parse_line(line)
-            if event:
-                self.engine.db.insert_log_event(event)
-                threats = self.engine.process_event(event)
-                for threat in threats:
-                    asyncio.run_coroutine_threadsafe(
-                        self.pipeline.handle_threat(threat), self.loop
-                    )
+        # Leave a half-written last line for the next change.
+        end = data.rfind(b"\n") + 1
+        if not end:
+            return
+        self._position += end
+        lines = data[:end].decode(errors="replace").split("\n")
+        self.loop.call_soon_threadsafe(self._ingest_lines, lines)
 
+    def _ingest_lines(self, lines: list[str]):
+        for line in lines:
+            try:
+                _ingest_line(self.engine, self.pipeline, line)
+            except Exception:
+                # The line itself may hold private data, so it is not logged.
+                logger.exception("Could not process a syslog line")
 
-# ── UDP Syslog Listener ────────────────────────────────────────────
 
 class SyslogUDPProtocol(asyncio.DatagramProtocol):
     """UDP syslog receiver."""
@@ -146,13 +214,7 @@ class SyslogUDPProtocol(asyncio.DatagramProtocol):
         self.pipeline = pipeline
 
     def datagram_received(self, data: bytes, addr: tuple):
-        line = data.decode(errors="replace").strip()
-        event = parse_line(line)
-        if event:
-            self.engine.db.insert_log_event(event)
-            threats = self.engine.process_event(event)
-            for threat in threats:
-                asyncio.ensure_future(self.pipeline.handle_threat(threat))
+        _ingest_line(self.engine, self.pipeline, data.decode(errors="replace").strip())
 
 
 # ── HTTP API (aiohttp) ─────────────────────────────────────────────
@@ -1010,6 +1072,7 @@ async def run_daemon():
         router_key=config.get("router_key"),
         slack_webhook=config.get("slack_webhook"),
         imessage_recipient=config.get("imessage_recipient"),
+        geoip_lookup=resolve_geoip_lookup(config),
     )
 
     loop = asyncio.get_event_loop()
@@ -1048,13 +1111,24 @@ async def run_daemon():
         or os.environ.get("ASUSGUARD_PORT")
         or config.get("api_port", 8088)
     )
+    api_host = resolve_api_host(config)
     _abort_if_already_serving(api_port)
     app = create_api(db, pipeline)
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", api_port)
-    await site.start()
-    logger.info("HTTP API listening on port %d", api_port)
+    await web.TCPSite(runner, api_host, api_port).start()
+    # Loopback stays available with any address: local tools use it, and so does
+    # the check that only one daemon runs per machine. Look at what was bound, as
+    # a host name or a short form such as 127.1 can already mean loopback.
+    if not {"127.0.0.1", "0.0.0.0"} & {address[0] for address in runner.addresses}:
+        await web.TCPSite(runner, "127.0.0.1", api_port).start()
+    bound = [address[0] for address in runner.addresses]
+    logger.info("HTTP API listening on %s port %d", " and ".join(bound), api_port)
+    if not all(ipaddress.ip_address(host.split("%")[0]).is_loopback for host in bound):
+        logger.warning(
+            "The HTTP API is reachable from the network, and its read-only pages "
+            "(threats, blocked addresses, profiles) need no sign-in. Use it on a trusted network only."
+        )
 
     # 8b. Start ecosystem HubRuntime bridge (non-fatal standalone fallback)
     try:

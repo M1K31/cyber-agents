@@ -2,7 +2,7 @@
 
 **Product**: Cyber Agents (`cyber-agents` & `AegisSIEM_Daemon`)  
 **Owner & Maintainer**: Smart Industries LLC (Mikel Smart)  
-**Effective Date**: November 2026  
+**Effective Date**: December 2026  
 
 ---
 
@@ -15,11 +15,19 @@ All daemon state, threat records, attacker profiles, approval checkpoints, and a
 - **Credential Hygiene & Redaction**: Installed pre-execution and post-execution hooks (`credential-leak-guard.js`, `output-credential-redactor.js`, `pre-command-scope-check.js`) run locally to prevent secrets, API keys, and out-of-scope targets from leaking into command arguments, outputs, or LLM prompts.
 - **Authentication Secrets**: Inter-service HMAC secrets (`~/.config/ecosystem/secret.env`) and optional cloud provider keys (`~/.config/ecosystem/provider_keys.json`) are stored locally with owner-only (`0600`) permissions and are never transmitted to Smart Industries LLC.
 
-## 3. External Network Communications (Opt-In Only)
-Cyber Agents includes **no** telemetry beacons, analytics SDKs, or third-party tracking:
+## 3. External Network Communications
+Cyber Agents includes **no** telemetry beacons, analytics SDKs, or third-party tracking. Nothing is sent to Smart Industries LLC. Apart from the WHOIS and reverse DNS lookups in item 4, external communications are opt-in only:
 1. **Local-First AI Routing**: By default, security analysis uses a local Ollama model (`http://localhost:11434`) with cloud fallback disabled (`allow_cloud_fallback: false`). Cloud LLM providers (Anthropic, OpenAI, Google Gemini) are invoked only when explicitly enabled by the administrator in the shared Ecosystem AI Profile.
 2. **Optional Threat Intelligence MCP Servers**: Integrations with VirusTotal, Shodan, AbuseIPDB, NVD, or Slack run only when the operator explicitly configures their own API credentials and invokes those tools within authorized scope.
 3. **Authorized Scope Enforcement**: Active reconnaissance or defensive verification tools operate strictly within operator-defined authorized network scopes.
+4. **WHOIS and Reverse DNS Lookups (automatic)**: When the daemon detects a threat from a public IP address, it looks that address up with the system `whois` and `dig` tools, if the policy engine allows it. The address goes to the public WHOIS registries and to your configured DNS resolver, normally unencrypted. Private network addresses are never looked up.
+5. **GeoIP Lookups (optional, off by default)**: The daemon can also ask the third-party service **ip-api.com** for the country, city and network owner of an attacking public IP address.
+   - **What is sent**: that IP address. As with any web request, ip-api.com also sees your own public IP address. No log lines, account names or other data are sent.
+   - **How it is sent**: over plain, unencrypted HTTP, because the service's free tier does not offer HTTPS. Anyone on the network path can see which address was looked up.
+   - **How to turn it on**: set `geoip_lookup: true` in `~/.aegissiem-daemon/config.yml`, or `AEGISSIEM_GEOIP_LOOKUP=1` in the daemon's environment, then restart the daemon. The environment variable takes priority over the file.
+   - **How to turn it off**: remove both settings, or set `AEGISSIEM_GEOIP_LOOKUP=0`, then restart the daemon.
+   - **Claude Code agents**: the Log Analyst agent is instructed to query ip-api.com only when you ask for a GeoIP lookup.
+6. **Dashboard and API Access**: The daemon's web dashboard and HTTP API accept connections only from the same computer unless you enable network access (see `usage.md`).
 
 ## 4. Policy Engine, Provisional Containment & Step-Up Auth
 - **Fail-Closed Policy Gating**: Every model-proposed mitigation or scanning request is evaluated by `ecosystem-policy` before execution. The model can never execute actions directly.

@@ -105,6 +105,9 @@ async def reverse_dns(ip: str) -> Optional[str]:
 async def geoip_lookup(ip: str) -> dict:
     """GeoIP lookup via ip-api.com (free tier, no key needed).
 
+    The free tier has no HTTPS, so the address travels unencrypted. Callers must
+    only use this when the operator has opted in (see PRIVACY.md section 3).
+
     Returns dict with: country, city, asn, asn_org
     """
     result: dict[str, Optional[str]] = {
@@ -133,12 +136,13 @@ async def geoip_lookup(ip: str) -> dict:
     return result
 
 
-async def run_recon(db: Database, ip: str) -> Optional[AttackerProfile]:
-    """Run all reconnaissance in parallel and update the profile in the database.
+async def run_recon(db: Database, ip: str, *, geoip: bool = False) -> Optional[AttackerProfile]:
+    """Run the enabled lookups in parallel and update the profile in the database.
 
     Args:
         db: Database instance.
         ip: Target IP address.
+        geoip: Also ask ip-api.com for the location (opt-in, plain HTTP).
 
     Returns:
         Updated AttackerProfile or None if IP is private.
@@ -149,13 +153,12 @@ async def run_recon(db: Database, ip: str) -> Optional[AttackerProfile]:
 
     logger.info("Running recon for %s", ip)
 
-    # Run all lookups in parallel
-    whois_result, rdns_result, geoip_result = await asyncio.gather(
-        whois_lookup(ip),
-        reverse_dns(ip),
-        geoip_lookup(ip),
-        return_exceptions=True,
-    )
+    # Run the lookups in parallel
+    lookups = [whois_lookup(ip), reverse_dns(ip)]
+    if geoip:
+        lookups.append(geoip_lookup(ip))
+    whois_result, rdns_result, *rest = await asyncio.gather(*lookups, return_exceptions=True)
+    geoip_result = rest[0] if rest else {}
 
     # Handle exceptions from gather
     if isinstance(whois_result, Exception):

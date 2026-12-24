@@ -212,9 +212,12 @@ class ResponsePipeline:
         imessage_recipient: Optional[str] = None,
         policy_engine: Any = None,
         approval_queue: Any = None,
+        geoip_lookup: bool = False,
     ):
         self.db = db
         self.honeypot = honeypot_manager
+        # Opt-in: sends attacker addresses to ip-api.com over plain HTTP.
+        self.geoip_lookup = geoip_lookup
         # Monotonic honeypot-deployment lease: a revert only tears down the
         # deployment it owns, so an expiring old lease cannot stop a newer one.
         self._honeypot_lease = 0
@@ -514,7 +517,7 @@ class ResponsePipeline:
             )
             if recon_decision.result in ("allow", "allow_and_notify"):
                 try:
-                    await run_recon(self.db, threat.source_ip)
+                    await run_recon(self.db, threat.source_ip, geoip=self.geoip_lookup)
                 except Exception as e:
                     logger.warning("Recon failed for %s: %s", threat.source_ip, e)
 
