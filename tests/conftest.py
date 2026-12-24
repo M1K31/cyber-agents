@@ -47,6 +47,12 @@ def _no_real_http(request, monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", _blocked_urlopen)
 
 
+@pytest.fixture(autouse=True)
+def _no_real_secret_file(tmp_path: Path, monkeypatch):
+    """The daemon creates the shared secret on first run: keep that out of ~/.config/ecosystem."""
+    monkeypatch.setenv("ECOSYSTEM_SECRET_FILE", str(tmp_path / "ecosystem" / "secret.env"))
+
+
 @pytest.fixture
 def eco_env(tmp_path: Path, monkeypatch) -> Path:
     """Isolated state dir, config file, step-up store and HMAC secret; fresh policy singletons.

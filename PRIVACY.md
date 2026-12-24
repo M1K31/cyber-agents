@@ -13,7 +13,7 @@ Cyber Agents (`cyber-agents`) is a **local-first cybersecurity agent harness and
 All daemon state, threat records, attacker profiles, approval checkpoints, and audit logs remain **on your local machine** by default:
 - **Local State Database**: Threat detections, syslog events, blocked IPs, and approval checkpoints are stored locally in SQLite (`~/.aegissiem/daemon.db` or configured state directory).
 - **Credential Hygiene & Redaction**: Installed pre-execution and post-execution hooks (`credential-leak-guard.js`, `output-credential-redactor.js`, `pre-command-scope-check.js`) run locally to prevent secrets, API keys, and out-of-scope targets from leaking into command arguments, outputs, or LLM prompts.
-- **Authentication Secrets**: Inter-service HMAC secrets (`~/.config/ecosystem/secret.env`) and optional cloud provider keys (`~/.config/ecosystem/provider_keys.json`) are stored locally with owner-only (`0600`) permissions and are never transmitted to Smart Industries LLC.
+- **Authentication Secrets**: Inter-service HMAC secrets (`~/.config/ecosystem/secret.env`) and optional cloud provider keys (`~/.config/ecosystem/provider_keys.json`) are stored locally with owner-only (`0600`) permissions and are never transmitted to Smart Industries LLC. The daemon creates the HMAC secret when it starts on a computer that has none, and never changes an existing file.
 
 ## 3. External Network Communications
 Cyber Agents includes **no** telemetry beacons, analytics SDKs, or third-party tracking. Nothing is sent to Smart Industries LLC. Apart from the WHOIS and reverse DNS lookups in item 4, external communications are opt-in only:

@@ -99,6 +99,7 @@ The daemon hosts a real-time SOC triage dashboard on port **8088**:
 - **GeoIP Lookups Switch**: Turns ip-api.com lookups for attacker profiles on or off. Off by default; needs a 6-digit code to change.
 - **Two-Factor Step-Up Authentication**:
   - Click **Setup 2FA** to generate a local RFC 6238 TOTP seed.
+  - Codes need the shared secret in `~/.config/ecosystem/secret.env`. The daemon creates it on first start and never changes an existing file. If the dashboard answers a code with error 503, the secret is missing or unusable, and the daemon's log says why.
   - Enter 6-digit TOTP code in the top header to authorize privileged action classes (`contain`, `remediate`, `system_change`).
 
 ---

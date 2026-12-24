@@ -286,6 +286,42 @@ def _duration_to_seconds(raw: Any) -> tuple[int | None, bool]:
     return 1800, False
 
 
+def ensure_shared_secret() -> None:
+    """Create the shared ecosystem secret on a machine that has none yet.
+
+    2FA sign-ins are signed with it. Call this once at startup, never per request.
+    A secret file that already exists is left alone whatever is in it, because other
+    apps and paired devices may depend on it. Problems are logged, never raised.
+    """
+    try:
+        from .ecosystem_bridge import _ensure_ecosystem_paths
+
+        _ensure_ecosystem_paths()
+        from ecosystem_auth import tokens
+
+        try:
+            tokens.get_ecosystem_secret()
+            return
+        except RuntimeError:
+            pass
+        path = tokens.secret_file_path()
+        if os.environ.get("ECOSYSTEM_HMAC_SECRET"):
+            raise RuntimeError("the value of ECOSYSTEM_HMAC_SECRET is not allowed")
+        if os.path.lexists(path):
+            raise RuntimeError(f"{path} exists but has no usable secret in it, and was left as it is")
+        # Keep the file private from the moment it is created.
+        previous_umask = os.umask(0o077)
+        try:
+            tokens.ensure_ecosystem_secret()
+        finally:
+            os.umask(previous_umask)
+        logger.info("Created the shared secret for this computer in %s", path)
+    except Exception as exc:
+        logger.warning(
+            "No usable shared secret, so 2FA codes and everything that needs one will not work: %s", exc
+        )
+
+
 def _is_loopback_request(request: web.Request) -> bool:
     if request.headers.get("X-Forwarded-For"):
         return False
@@ -396,6 +432,24 @@ def create_api(db: Database, pipeline: ResponsePipeline, *, step_up_auth: Any = 
             nonce_store=nonce_store,
         )
 
+    def _require_shared_secret() -> None:
+        """Answer 503 when sign-ins cannot be signed or checked.
+
+        Call it before checking a code: the check uses the code up.
+        """
+        if step_up_auth is not None:
+            return  # the caller's authenticator may bring its own signing key
+        try:
+            get_ecosystem_secret()
+        except RuntimeError:
+            detail = (
+                "2FA codes cannot be checked because this computer has no usable shared secret. "
+                "The daemon's log says why."
+            )
+            raise web.HTTPServiceUnavailable(
+                text=json.dumps({"detail": detail}), content_type="application/json"
+            ) from None
+
     def _authenticate_privileged(
         request: web.Request,
         body: dict[str, Any],
@@ -413,6 +467,7 @@ def create_api(db: Database, pipeline: ResponsePipeline, *, step_up_auth: Any = 
             str(body.get("step_up_token") or request.headers.get("X-Ecosystem-Step-Up") or "").strip()
         )
         if token:
+            _require_shared_secret()
             claims = step_up.verify_step_up_token(token, required_scope=required_scope)
             if claims:
                 return (str(claims["sub"]), str(claims["amr"]), token)
@@ -420,6 +475,7 @@ def create_api(db: Database, pipeline: ResponsePipeline, *, step_up_auth: Any = 
         operator_id = str(body.get("operator_id") or "admin").strip()
         totp_code = str(body.get("totp_code") or body.get("step_up_credential") or "").strip()
         if totp_code and len(totp_code) == 6 and totp_code.isdigit():
+            _require_shared_secret()
             issued = step_up.verify_totp_and_issue_token(operator_id, totp_code, scope=required_scope)
             if issued:
                 return (operator_id, "totp", str(issued["step_up_token"]))
@@ -681,7 +737,13 @@ def create_api(db: Database, pipeline: ResponsePipeline, *, step_up_auth: Any = 
         # Allow loopback, an HMAC peer, OR an authenticated operator step-up so a
         # remote operator with a valid TOTP/passkey can Freeze (previously remote
         # operators got 401 even with a valid factor).
-        auth_info = _authenticate_privileged(request, body)
+        try:
+            auth_info = _authenticate_privileged(request, body)
+        except web.HTTPServiceUnavailable:
+            # Freeze needs no sign-in on this machine, so it must not fail for one.
+            if not _is_loopback_request(request):
+                raise
+            auth_info = None
         if not _is_loopback_request(request) and auth_info is None:
             return web.json_response({"detail": "Authentication required for remote Freeze"}, status=401)
         # Attribute the audit record to the authenticated identity, never a
@@ -847,6 +909,7 @@ def create_api(db: Database, pipeline: ResponsePipeline, *, step_up_auth: Any = 
         body = await _read_json_optional(request)
         operator_id = str(body.get("operator_id") or "admin").strip()
         code = str(body.get("totp_code") or "").strip()
+        _require_shared_secret()
         issued = step_up.verify_totp_and_issue_token(operator_id, code)
         if not issued:
             return web.json_response({"detail": "Invalid or replayed TOTP code"}, status=401)
@@ -1256,6 +1319,7 @@ async def run_daemon():
     )
     api_host = resolve_api_host(config)
     _abort_if_already_serving(api_port)
+    ensure_shared_secret()
     app = create_api(db, pipeline)
     runner = web.AppRunner(app)
     await runner.setup()
