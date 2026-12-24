@@ -416,7 +416,9 @@ function renderGeoipSetting(setting) {
 async function recheckGeoipSetting() {
     geoipChanges++;
     try {
-        renderGeoipSetting(await apiGet('/api/settings/geoip'));
+        var setting = await apiGet('/api/settings/geoip');
+        geoipChanges++;  // also discard polls that started during this read
+        renderGeoipSetting(setting);
         setGeoipMessage('The connection dropped before the change was confirmed. The switch shows the current setting.', true);
         refreshAll();
     } catch (_) {
