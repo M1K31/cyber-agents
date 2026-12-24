@@ -233,7 +233,18 @@ async def start_daemon_hub(api_port: int) -> Any:
         health_endpoint="/api/status",
         capabilities=build_cyber_agents_capabilities(),
     )
-    mode = await hub.start()
+    try:
+        mode = await hub.start()
+    except asyncio.CancelledError:
+        # The daemon is stopping before the hub connected: undo what start() did.
+        try:
+            await hub.stop()
+        finally:
+            # stop() leaves a hub process it launched but had not yet seen healthy.
+            terminate_sidecar = getattr(hub, "_terminate_sidecar", None)
+            if terminate_sidecar is not None:
+                terminate_sidecar()
+        raise
     _active_hub = hub
     logger.info("cyber-agents HubRuntime active in %s mode (role=%s)", mode, hub.role.value)
     return hub

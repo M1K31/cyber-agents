@@ -24,7 +24,7 @@ import subprocess
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import yaml
 import aiohttp
@@ -1041,6 +1041,52 @@ async def daily_summary_loop(db: Database, pipeline: ResponsePipeline):
         await asyncio.sleep(86400)  # 24 hours
 
 
+# ── Shutdown Signals ────────────────────────────────────────────────
+
+def _catch_stop_signals(loop: asyncio.AbstractEventLoop, on_stop: Callable[[], None]) -> bool:
+    """Call ``on_stop`` on the event loop when the process is asked to stop.
+
+    Returns False where asyncio cannot catch signals itself (Windows). Plain
+    signal handlers are used there, and an idle loop may not notice one until it
+    next wakes, so the caller has to wake it regularly.
+    """
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, on_stop)
+        return True
+    except NotImplementedError:
+        pass
+
+    def _forward(signum, frame):
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(on_stop)
+
+    # SIGBREAK (Ctrl+Break, or the console closing) exists only on Windows.
+    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), _forward)
+    return False
+
+
+async def _wait_for_stop(stop_event: asyncio.Event, loop_catches_signals: bool) -> None:
+    """Wait for a stop request, waking regularly where a signal cannot wake the loop."""
+    if loop_catches_signals:
+        await stop_event.wait()
+    else:
+        while not stop_event.is_set():
+            await asyncio.sleep(0.5)
+
+
+async def _connect_hub(api_port: int) -> None:
+    """Join the ecosystem hub; the daemon runs standalone when that fails."""
+    try:
+        from .ecosystem_bridge import start_daemon_hub
+
+        await start_daemon_hub(api_port)
+    except Exception as exc:
+        logger.warning("Ecosystem HubRuntime not started (standalone mode): %s", exc)
+
+
 # ── Main Daemon ─────────────────────────────────────────────────────
 
 async def run_daemon():
@@ -1076,6 +1122,17 @@ async def run_daemon():
     )
 
     loop = asyncio.get_event_loop()
+
+    # Catch stop requests before anything starts, so one that arrives during
+    # startup still ends in the cleanup below.
+    stop_event = asyncio.Event()
+
+    def _signal_handler():
+        logger.info("Shutdown signal received")
+        stop_event.set()
+
+    loop_catches_signals = _catch_stop_signals(loop, _signal_handler)
+    stop_task = asyncio.create_task(_wait_for_stop(stop_event, loop_catches_signals))
 
     # 4. Start syslog input (file watcher or UDP)
     syslog_mode = config.get("syslog_mode", "file")
@@ -1130,26 +1187,16 @@ async def run_daemon():
             "(threats, blocked addresses, profiles) need no sign-in. Use it on a trusted network only."
         )
 
-    # 8b. Start ecosystem HubRuntime bridge (non-fatal standalone fallback)
-    try:
-        from .ecosystem_bridge import start_daemon_hub
-
-        await start_daemon_hub(api_port)
-    except Exception as exc:
-        logger.warning("Ecosystem HubRuntime not started (standalone mode): %s", exc)
-
-    # Handle shutdown
-    stop_event = asyncio.Event()
-
-    def _signal_handler():
-        logger.info("Shutdown signal received")
-        stop_event.set()
-
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, _signal_handler)
-
-    logger.info("AegisSIEM daemon running. Press Ctrl+C to stop.")
-    await stop_event.wait()
+    # 8b. Start ecosystem HubRuntime bridge (non-fatal standalone fallback). It can
+    # take seconds, so a stop request interrupts it.
+    hub_task = asyncio.create_task(_connect_hub(api_port))
+    await asyncio.wait({hub_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+    if hub_task.done():
+        logger.info("AegisSIEM daemon running. Press Ctrl+C to stop.")
+        await stop_task
+    else:
+        hub_task.cancel()
+        await asyncio.gather(hub_task, return_exceptions=True)
 
     # Cleanup
     logger.info("Shutting down...")
