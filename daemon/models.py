@@ -6,7 +6,9 @@ import enum
 from datetime import datetime
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
+
+from .addresses import is_home_address
 
 
 class EventType(str, enum.Enum):
@@ -43,6 +45,11 @@ class LogEvent(BaseModel):
     router: str = ""  # name of the router the line came from, when known
 
 
+# Raised by failed sign-ins to the router
+SIGN_IN_THREATS = {"brute_force_burst", "brute_force_slow", "brute_force_success"}
+HOME_DEVICE_NOTE = "Home devices are not blocked automatically"
+
+
 class ThreatEvent(BaseModel):
     id: Optional[int] = None
     timestamp: datetime
@@ -53,6 +60,12 @@ class ThreatEvent(BaseModel):
     raw_log: str = ""
     status: ThreatStatus = ThreatStatus.open
     auto_block_at: Optional[datetime] = None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def home_device(self) -> bool:
+        """A device at home had trouble signing in to the router: alert, but never block by itself."""
+        return self.threat_type in SIGN_IN_THREATS and is_home_address(self.source_ip)
 
 
 class BlockedIP(BaseModel):

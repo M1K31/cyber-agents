@@ -9,7 +9,7 @@ from typing import Optional
 
 import httpx
 
-from .models import Severity, ThreatEvent
+from .models import HOME_DEVICE_NOTE, Severity, ThreatEvent
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +33,8 @@ def format_threat_message(threat: ThreatEvent) -> str:
     ]
     if threat.auto_block_at:
         lines.append(f"Auto-block at: {threat.auto_block_at.isoformat()}")
+    elif threat.home_device:
+        lines.append(f"Auto-block: {HOME_DEVICE_NOTE}")
     if threat.raw_log:
         lines.append(f"Log: {threat.raw_log[:200]}")
     return "\n".join(lines)

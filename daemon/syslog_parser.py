@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+from .addresses import normalize_ip
 from .models import EventType, LogEvent
 
 # ── Regex patterns ──────────────────────────────────────────────────
@@ -20,7 +21,7 @@ PRIORITY_RE = re.compile(r"^<\d{1,3}>")
 
 # Older firmware writes "fail" and "success", newer "failed" and "successful".
 LOGIN_RE = re.compile(
-    r"HTTPD:\s+\[LOGIN\]\[https?\]\[(Web|APP)\]\s+(fail(?:ed)?|captcha error|success(?:ful)?)\s+\((\d+\.\d+\.\d+\.\d+)\)"
+    r"HTTPD:\s+\[LOGIN\]\[https?\]\[(Web|APP)\]\s+(fail(?:ed)?|captcha error|success(?:ful)?)\s+\((\d+\.\d+\.\d+\.\d+|[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*)\)"
 )
 
 DEAUTH_RE = re.compile(
@@ -39,7 +40,7 @@ def classify_event(message: str) -> tuple[EventType, Optional[str], Optional[str
     login_match = LOGIN_RE.search(message)
     if login_match:
         outcome = login_match.group(2).lower()
-        ip = login_match.group(3)
+        ip = normalize_ip(login_match.group(3))
         if outcome.startswith("fail"):
             return EventType.LOGIN_FAIL, ip, None
         elif outcome == "captcha error":

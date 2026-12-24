@@ -80,6 +80,10 @@ def check_escalation(db: Database, ip: str) -> Optional[EscalationLevel]:
 
 # ── Brute Force Detector ───────────────────────────────────────────
 
+# Fewer failures before a sign-in are somebody mistyping their password
+MIN_FAILURES_BEFORE_SUCCESS = 3
+
+
 class BruteForceDetector:
     """Detects brute force login attempts using sliding windows."""
 
@@ -96,11 +100,26 @@ class BruteForceDetector:
         self.auto_block_delay = auto_block_delay  # seconds
         self._failures: dict[str, list[datetime]] = {}
         self._total_failures: dict[str, int] = {}
+        self._since_success: dict[str, int] = {}
         self._alerted: set[str] = set()
 
     def _prune(self, ip: str, now: datetime):
         cutoff = now - timedelta(seconds=self.window)
         self._failures[ip] = [t for t in self._failures.get(ip, []) if t > cutoff]
+
+    def _threat(self, event: LogEvent, threat_type: str, severity: Severity, delay: int) -> ThreatEvent:
+        """A threat whose address is blocked after ``delay`` seconds, unless it is a home device."""
+        threat = ThreatEvent(
+            timestamp=event.timestamp,
+            router_name=event.router or event.source,
+            threat_type=threat_type,
+            source_ip=event.source_ip,
+            severity=severity,
+            raw_log=event.raw_line,
+        )
+        if not threat.home_device:
+            threat.auto_block_at = event.timestamp + timedelta(seconds=delay)
+        return threat
 
     def process(self, event: LogEvent) -> Optional[ThreatEvent]:
         ip = event.source_ip
@@ -110,20 +129,13 @@ class BruteForceDetector:
         now = event.timestamp
 
         if event.event_type == EventType.LOGIN_SUCCESS:
-            # Success from a previously-failed IP = brute force success
-            if ip in self._failures and self._failures[ip]:
+            # Several failures, then a success = brute force success. After fewer, the
+            # other counts stay: a success must not hide the guessing around it.
+            if self._since_success.pop(ip, 0) >= MIN_FAILURES_BEFORE_SUCCESS:
                 self._failures.pop(ip, None)
                 self._total_failures.pop(ip, None)
                 self._alerted.discard(ip)
-                return ThreatEvent(
-                    timestamp=now,
-                    router_name=event.router or event.source,
-                    threat_type="brute_force_success",
-                    source_ip=ip,
-                    severity=Severity.CRITICAL,
-                    raw_log=event.raw_line,
-                    auto_block_at=now,  # Immediate
-                )
+                return self._threat(event, "brute_force_success", Severity.CRITICAL, 0)
             return None
 
         if event.event_type not in (EventType.LOGIN_FAIL, EventType.CAPTCHA_ERROR):
@@ -132,6 +144,7 @@ class BruteForceDetector:
         # Track failure
         self._failures.setdefault(ip, []).append(now)
         self._total_failures[ip] = self._total_failures.get(ip, 0) + 1
+        self._since_success[ip] = self._since_success.get(ip, 0) + 1
         self._prune(ip, now)
 
         burst_count = len(self._failures[ip])
@@ -140,28 +153,12 @@ class BruteForceDetector:
         # Burst detection: N failures within window
         if burst_count >= self.max_failures and ip not in self._alerted:
             self._alerted.add(ip)
-            return ThreatEvent(
-                timestamp=now,
-                router_name=event.router or event.source,
-                threat_type="brute_force_burst",
-                source_ip=ip,
-                severity=Severity.HIGH,
-                raw_log=event.raw_line,
-                auto_block_at=now + timedelta(seconds=self.auto_block_delay),
-            )
+            return self._threat(event, "brute_force_burst", Severity.HIGH, self.auto_block_delay)
 
         # Slow brute force detection
         if total >= self.slow_threshold and f"{ip}_slow" not in self._alerted:
             self._alerted.add(f"{ip}_slow")
-            return ThreatEvent(
-                timestamp=now,
-                router_name=event.router or event.source,
-                threat_type="brute_force_slow",
-                source_ip=ip,
-                severity=Severity.HIGH,
-                raw_log=event.raw_line,
-                auto_block_at=now + timedelta(seconds=self.auto_block_delay),
-            )
+            return self._threat(event, "brute_force_slow", Severity.HIGH, self.auto_block_delay)
 
         return None
 

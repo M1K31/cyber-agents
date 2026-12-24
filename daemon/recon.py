@@ -3,34 +3,22 @@
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import logging
 import re
 from typing import Optional
 
 import httpx
 
+from .addresses import is_home_address, normalize_ip
 from .db import Database
 from .models import AttackerProfile
 
 logger = logging.getLogger(__name__)
 
-PRIVATE_RANGES = [
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("169.254.0.0/16"),
-]
-
 
 def is_private(ip: str) -> bool:
-    """Check if an IP is in a private/reserved range."""
-    try:
-        addr = ipaddress.ip_address(ip)
-        return any(addr in net for net in PRIVATE_RANGES)
-    except ValueError:
-        return True
+    """True for an address that must not be looked up: one at home, or text that is no address."""
+    return is_home_address(ip) or normalize_ip(ip) is None
 
 
 async def whois_lookup(ip: str) -> dict:

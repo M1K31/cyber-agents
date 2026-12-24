@@ -236,7 +236,7 @@ function renderThreats(threats, logs) {
         }
         var row = el('tr', null, [
             el('td', { textContent: String(t.source_ip || '') }),
-            el('td', { textContent: String(t.threat_type || '') }),
+            el('td', { textContent: String(t.threat_type || '') + (t.home_device && t.status === 'open' ? ' (home device: not blocked automatically)' : '') }),
             el('td', null, [severityBadge(t.severity)]),
             el('td', { textContent: String(t.count != null ? t.count : '') }),
             el('td', { textContent: timeAgo(t.first_seen), title: String(t.first_seen || '') }),
