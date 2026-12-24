@@ -16,7 +16,7 @@ from daemon import ecosystem_bridge
 from daemon.aegissiem_daemon import SyslogFileHandler, SyslogUDPProtocol, create_api
 from daemon.db import Database
 from daemon.detection import DetectionEngine
-from daemon.models import BlockedIP, ThreatStatus
+from daemon.models import BlockedIP, Severity, ThreatEvent, ThreatStatus
 from daemon.response import ResponsePipeline
 from daemon.router_logs import RouterLogIntake
 
@@ -438,6 +438,48 @@ def test_a_blocked_alert_covers_an_attack_only_while_the_address_is_blocked(run,
         assert statuses == (["blocked"] if still_blocked else ["blocked", "open"])
 
     run(scenario)
+
+
+def test_an_alert_whose_unblock_waits_for_the_router_does_not_hide_a_later_attack(run):
+    async def scenario(w):
+        w.direct(*_forged_burst())
+        await asyncio.sleep(0)
+        w.db.insert_blocked_ip(BlockedIP(ip=IP))
+        w.db.update_threat_status(w.threats[0].id, ThreatStatus.blocked)
+        w.db.clear_auto_block_deadline(w.threats[0].id)  # denied, but the router does not answer
+        await w.feed([_line(s) for s in range(5)])
+        _, real = sorted(w.db.get_threats(), key=lambda t: t.id)
+        assert real.status is ThreatStatus.open
+        assert real.auto_block_at - real.timestamp == timedelta(hours=3)
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("same_time", [True, False])
+@pytest.mark.parametrize("called_off", [True, False])
+@pytest.mark.parametrize("address_blocked", [True, False])
+@pytest.mark.parametrize("status", list(ThreatStatus))
+def test_an_alert_is_corrected_only_while_it_protects(tmp_path, status, address_blocked, called_off, same_time):
+    seen = datetime(2026, 3, 4, 3, 55)
+
+    def threat(at):
+        return ThreatEvent(timestamp=at, threat_type="brute_force_burst", source_ip=IP, severity=Severity.HIGH,
+                           raw_log="log", auto_block_at=at + timedelta(hours=3))
+
+    db = Database(tmp_path / "states.db")
+    known = db.insert_threat(threat(seen))
+    db.update_threat_status(known, status)
+    if address_blocked:
+        db.insert_blocked_ip(BlockedIP(ip=IP))
+    if called_off:
+        db.clear_auto_block_deadline(known)
+
+    corrected = db.correct_threat(known, threat(seen if same_time else seen + timedelta(minutes=5)))
+
+    in_force = status is ThreatStatus.open or (status is ThreatStatus.blocked and address_blocked)
+    assert corrected is (in_force and (same_time or not called_off))
+    assert (db.get_threat(known).auto_block_at is None) is called_off
+    db.close()
 
 
 def test_a_block_that_was_called_off_stays_off(run):

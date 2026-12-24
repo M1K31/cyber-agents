@@ -265,9 +265,9 @@ class Database:
             cur = self.conn.execute(
                 """UPDATE threats SET timestamp = :time, router_name = :router, raw_log = :log,
                        auto_block_at = CASE WHEN auto_block_at IS NULL THEN NULL ELSE :deadline END
-                   WHERE id = :id AND (
-                       (status = 'open' AND (auto_block_at IS NOT NULL OR :deadline IS NULL OR timestamp = :time))
-                       OR (status = 'blocked' AND EXISTS (
+                   WHERE id = :id
+                       AND (auto_block_at IS NOT NULL OR :deadline IS NULL OR timestamp = :time)
+                       AND (status = 'open' OR (status = 'blocked' AND EXISTS (
                            SELECT 1 FROM blocked_ips
                            WHERE blocked_ips.ip = threats.source_ip AND unblocked_at IS NULL)))""",
                 {
