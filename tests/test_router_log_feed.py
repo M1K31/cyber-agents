@@ -469,7 +469,7 @@ def test_the_second_report_survives_when_the_first_alert_cannot_be_stored(run, m
             daemon_mod._ingest_lines(w.engine, w.pipeline, pairs, w.intake, "aegissiem")
 
         def direct():
-            w.direct(*(lines if feed_is_first else _forged_burst()))
+            w.direct(*_forged_burst())
 
         first, second = (feed, direct) if feed_is_first else (direct, feed)
 
@@ -491,7 +491,9 @@ def test_the_second_report_survives_when_the_first_alert_cannot_be_stored(run, m
             second()
             await asyncio.sleep(0)
         [threat] = w.db.get_threats()
-        assert threat.raw_log == lines[4]
+        # AegisSIEM's details count, whichever report was saved
+        assert (threat.router_name, threat.raw_log, threat.timestamp.minute) == ("Home router", lines[4], 55)
+        assert _has_full_delay(threat)
         assert len(calls) == 2
 
     run(scenario)

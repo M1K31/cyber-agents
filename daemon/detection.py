@@ -16,6 +16,7 @@ from .models import (
     Severity,
     ThreatEvent,
 )
+from .syslog_parser import dns_rebind_name
 
 logger = logging.getLogger(__name__)
 
@@ -222,7 +223,7 @@ class DNSRebindDetector:
     MAX_SEEN = 1000
 
     def __init__(self):
-        self._seen: dict[str, datetime] = {}  # message -> when it was reported, oldest first
+        self._seen: dict[str, datetime] = {}  # name -> when it was reported, oldest first
 
     def process(self, event: LogEvent) -> Optional[ThreatEvent]:
         if event.event_type != EventType.DNS_REBIND:
@@ -234,13 +235,14 @@ class DNSRebindDetector:
                 return None
 
         # The router repeats the line at every lookup: report each name once a day
-        reported = self._seen.get(event.message)
+        name = dns_rebind_name(event.message)
+        reported = self._seen.get(name)
         if reported is not None and abs(event.received_at - reported) < self.REPEAT_AFTER:
             return None
-        self._seen.pop(event.message, None)
+        self._seen.pop(name, None)
         if len(self._seen) >= self.MAX_SEEN:
             self._seen.pop(next(iter(self._seen)))
-        self._seen[event.message] = event.received_at
+        self._seen[name] = event.received_at
 
         return ThreatEvent(
             timestamp=event.timestamp,

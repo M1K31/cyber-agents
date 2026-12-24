@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
 from .models import EventType, LogEvent, ThreatEvent
+from .syslog_parser import dns_rebind_name
 
 logger = logging.getLogger(__name__)
 
@@ -189,7 +190,8 @@ class RouterLogIntake:
 
     @staticmethod
     def _attack_key(event: LogEvent, threat: ThreatEvent) -> tuple:
-        return threat.threat_type, event.source_ip or event.mac_address or event.message
+        target = event.source_ip or event.mac_address or dns_rebind_name(event.message)
+        return threat.threat_type, target
 
     def unfinished_lines(self, batch_id: str, count: int) -> list[int]:
         """Positions of the lines to process in a batch of ``count`` lines.

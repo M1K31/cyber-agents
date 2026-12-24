@@ -29,6 +29,7 @@ DEAUTH_RE = re.compile(
 )
 
 DNS_REBIND_RE = re.compile(r"DNS[- ]rebind", re.IGNORECASE)
+DNS_REBIND_NAME_RE = re.compile(r"DNS[- ]rebind[^:]*:\s*(\S+)", re.IGNORECASE)
 
 
 def classify_event(message: str) -> tuple[EventType, Optional[str], Optional[str]]:
@@ -124,3 +125,9 @@ def parse_file(path: Path | str, year: Optional[int] = None) -> list[LogEvent]:
             if event is not None:
                 events.append(event)
     return events
+
+
+def dns_rebind_name(message: str) -> str:
+    """The name that a DNS rebind line reports, or the whole message if it names none."""
+    match = DNS_REBIND_NAME_RE.search(message)
+    return match.group(1).rstrip(".").lower() if match else message

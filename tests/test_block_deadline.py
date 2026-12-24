@@ -145,6 +145,54 @@ def test_dns_rebind_is_reported_once_a_day_for_each_name(monkeypatch):
     assert raised("nas.example", 24.1, 25) == 1
 
 
+def test_an_alert_saved_late_from_the_second_report_still_gives_three_hours(run, monkeypatch):  # noqa: F811
+    clock = FakeClock(monkeypatch, 2026, 8, 1, 12)
+
+    async def scenario(w):
+        record = w.pipeline.handle_threat
+
+        async def fail(threat):
+            raise RuntimeError("disk full")
+
+        lines = [clock.line(FAILED)] * 5
+        w.pipeline.handle_threat = fail
+        await w.feed(lines)
+        await asyncio.sleep(0)
+        w.pipeline.handle_threat = record
+        clock.advance(hours=5)
+        w.direct(*lines)
+        await asyncio.sleep(0)
+        [threat] = w.db.get_threats()
+        assert (threat.router_name, threat.auto_block_at) == ("Home router", clock.naive_utc + timedelta(hours=3))
+
+    run(scenario)
+
+
+REBIND_SPELLINGS = [
+    "dnsmasq[12]: possible DNS-rebind attack detected: nas.example",
+    "dnsmasq[12]: possible DNS rebind attack detected: NAS.example.",
+    "dnsmasq[34]: DNS rebind attack: nas.example",
+]
+
+
+@pytest.mark.parametrize("from_aegissiem", [[False] * 3, [True] * 3, [True, False, True]])
+def test_every_spelling_of_a_dns_rebind_line_counts_for_the_same_name(run, monkeypatch, from_aegissiem):  # noqa: F811
+    clock = FakeClock(monkeypatch, 2026, 8, 1, 12)
+
+    async def scenario(w):
+        for number, (text, feed) in enumerate(zip(REBIND_SPELLINGS, from_aegissiem)):
+            for line in (clock.line(text), clock.line(text.replace("nas", "tv").replace("NAS", "tv"))):
+                if feed:
+                    await w.feed([line], batch_id=f"{number}{line}")
+                else:
+                    w.direct(line)
+                clock.advance(minutes=1)
+        await asyncio.sleep(0)
+        assert sorted(t.raw_log.split()[-1].rstrip(".").lower() for t in w.threats) == ["nas.example", "tv.example"]
+
+    run(scenario)
+
+
 def test_the_names_that_are_remembered_are_limited(monkeypatch):
     start = FakeClock(monkeypatch, 2026, 8, 1, 12).naive_utc
     detector = DNSRebindDetector()

@@ -215,6 +215,11 @@ def _ingest_line(
                     is_covered = known.id is not None or intake.correct_pending(known, {})
                 if is_covered:
                     continue
+                if source != FEED_SOURCE:
+                    # AegisSIEM's alert could not be stored: keep what it said, but count
+                    # the time to a block from now, as nobody has seen an alert yet
+                    for name in ("timestamp", "router_name", "raw_log"):
+                        setattr(threat, name, getattr(known, name))
                 intake.remember_report(event, threat, source)
             intake.expect(threat)
             asyncio.ensure_future(intake.respond(threat, pipeline.handle_threat))
