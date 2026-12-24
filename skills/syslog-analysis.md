@@ -28,14 +28,14 @@ Pattern: `DNS-rebind` or `DNS rebind` (case-insensitive anywhere in message)
 ### Brute Force (Burst)
 - **Trigger**: 5+ login failures from same IP within 3600 seconds (1 hour)
 - **Severity**: HIGH
-- **Auto-block delay**: 10800 seconds (3 hours)
+- **Auto-block delay**: 10800 seconds (3 hours) from the arrival of the line; home devices are never blocked automatically
 
 ### Brute Force (Slow)
 - **Trigger**: 10+ cumulative login failures from same IP (any timeframe)
 - **Severity**: HIGH
 
 ### Brute Force Success
-- **Trigger**: Login success from IP with previous failures
+- **Trigger**: Login success from IP with 3+ failures since its last success
 - **Severity**: CRITICAL (compromise indicator)
 
 ### Deauth Flood
@@ -43,7 +43,7 @@ Pattern: `DNS-rebind` or `DNS rebind` (case-insensitive anywhere in message)
 - **Severity**: MEDIUM
 
 ### DNS Rebinding
-- **Trigger**: Any DNS rebind not in whitelist (chromecast, google, localhost)
+- **Trigger**: Any DNS rebind not in whitelist (chromecast, google, localhost), once a day for each name
 - **Severity**: MEDIUM
 
 ## Escalation State Machine

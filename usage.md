@@ -64,13 +64,15 @@ In file mode the daemon reads lines added after it starts, and keeps following t
 
 You can use both. An event that arrives directly and from AegisSIEM within an hour counts once.
 
-The dashboard shows above the **Threats** table when the last log line arrived and where it came from. If it says that no router logs have been received yet, an empty table does not mean that all is clear. This starts again each time the daemon restarts. AegisSIEM sends security events only, so on a quiet network it can take a while for the first one to arrive. The same details are under `router_logs` in `/api/status`.
+The dashboard shows above the **Threats** table when the last log line arrived and where it came from. If it says that no router logs have been received yet, an empty table does not mean that all is clear. This starts again each time the daemon restarts. AegisSIEM sends security events only, so on a quiet network it can take a while for the first one to arrive. The same details are under `router_logs` in `/api/status`. There, `receiving` says whether lines arrive from any source, while `source`, `path`, `port` and `available` describe only the daemon's own log file or UDP port.
+
+DNS rebinding raises one alert a day for each name, however often the router repeats the line.
 
 ### Failed Router Sign-Ins
 
 Five failed sign-ins to the router within an hour, or ten in total, raise a HIGH alert. A successful sign-in after three or more failures raises a CRITICAL one. One or two mistyped passwords raise nothing.
 
-- **Addresses on the internet** are blocked automatically: some time after a HIGH alert, and at once after a CRITICAL one. The delay after a HIGH alert is three hours where the clock shows UTC. It is longer east of that, and shorter to the west, where the block can follow at once.
+- **Addresses on the internet** are blocked automatically: three hours after a HIGH alert, and at once after a CRITICAL one. To stop a block, resolve the alert within the three hours. They are counted from the moment the log line arrives, so a wrong clock in the router does not change them. When you update from an older version, alerts that are still open get three hours from the first start.
 - **Devices on your home network** are never blocked automatically because of these alerts. The alert has the same severity and says so. You can still block the device yourself with **Block** in the **Threats** table.
 
 Home addresses are private, link-local and loopback ones, such as `192.168.x.x`, `10.x.x.x`, `fd..` and `fe80..`. A device at home that reaches the router with a public IPv6 address cannot be told apart from one on the internet, and is treated like one.

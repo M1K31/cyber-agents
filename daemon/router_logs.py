@@ -31,7 +31,7 @@ MAX_REMEMBERED_THREATS = 1_000
 # Sources can notice one attack on different lines, for example when one of them
 # missed a line. Seconds by which those lines may be apart, from how long the
 # detectors look back. Other threats show in a single line, the same for all.
-SAME_ATTACK_SECONDS = {"deauth_flood": 60, "brute_force_burst": 3600, "brute_force_slow": 86_400}
+SAME_ATTACK_SECONDS = {"deauth_flood": 60, "brute_force_burst": 3600, "brute_force_slow": 86_400, "dns_rebind": 86_400}
 
 
 def read_batch(data: Any) -> tuple[str, list[tuple[str, str]]]:
@@ -182,6 +182,8 @@ class RouterLogIntake:
             "port": self.port,
             "available": self.watching and (Path(self.path).is_file() if self.path else self.source == "udp"),
             "since": self._since.isoformat(),
+            # source, path, port and available describe the daemon's own input only
+            "receiving": last is not None,
             "last_received_at": last.isoformat() if last else None,
             "last_received_from": self._last_received_from,
             "lines_received": self._received,

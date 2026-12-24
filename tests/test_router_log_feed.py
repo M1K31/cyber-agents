@@ -16,7 +16,7 @@ from daemon import ecosystem_bridge
 from daemon.aegissiem_daemon import SyslogFileHandler, SyslogUDPProtocol, create_api
 from daemon.db import Database
 from daemon.detection import DetectionEngine
-from daemon.models import BlockedIP, Severity, ThreatEvent, ThreatStatus
+from daemon.models import BlockedIP, Severity, ThreatEvent, ThreatStatus, utc_now
 from daemon.response import ResponsePipeline
 from daemon.router_logs import RouterLogIntake
 
@@ -381,10 +381,13 @@ def test_a_forged_copy_sent_first_does_not_hide_a_break_in(run):
 def test_a_forged_line_with_a_later_time_does_not_hide_an_attack(run):
     async def scenario(w):
         lines = [_line(s) for s in range(5)]
-        later = lines[0].replace("Mar  4", "Mar  9")  # makes the detector forget the lines before it
+        later = lines[0].replace("Mar  4", "Mar  9")
         w.direct(*lines[:4], later, lines[4])
         await w.feed(lines)
-        assert [t.threat_type for t in w.threats] == ["brute_force_burst"]
+        # The forged line is counted over UDP and raises an alert beside the real one
+        assert [(t.threat_type, t.raw_log) for t in w.threats] == [
+            ("brute_force_burst", later), ("brute_force_burst", lines[4])
+        ]
 
     run(scenario)
 
@@ -406,8 +409,12 @@ def test_sources_that_notice_an_attack_on_different_lines_raise_one_threat(run, 
 
 
 def _forged_burst():
-    """Five false attempts dated 55 minutes ahead, which would put off the automatic block."""
+    """Five false attempts dated 55 minutes ahead."""
     return [_line(s).replace("03:55", "04:50") for s in range(5)]
+
+
+def _has_full_delay(threat) -> bool:
+    return abs(threat.auto_block_at - utc_now() - timedelta(hours=3)) < timedelta(minutes=1)
 
 
 def test_the_feed_corrects_an_alert_that_forged_lines_raised(run):
@@ -416,7 +423,7 @@ def test_the_feed_corrects_an_alert_that_forged_lines_raised(run):
         await w.feed([_line(s) for s in range(5)])
         [threat] = w.db.get_threats()
         assert threat.timestamp.strftime("%H:%M:%S") == "03:55:04"
-        assert threat.auto_block_at - threat.timestamp == timedelta(hours=3)
+        assert _has_full_delay(threat)
         assert (threat.router_name, threat.raw_log) == ("Home router", _line(4))
 
     run(scenario)
@@ -468,7 +475,7 @@ def test_an_alert_whose_block_was_called_off_does_not_hide_a_later_attack(run):
         await w.feed([_line(s) for s in range(5)])
         called_off, real = sorted(w.db.get_threats(), key=lambda t: t.id)
         assert called_off.auto_block_at is None
-        assert real.auto_block_at - real.timestamp == timedelta(hours=3)
+        assert _has_full_delay(real)
 
     run(scenario)
 
@@ -499,7 +506,7 @@ def test_an_alert_whose_unblock_waits_for_the_router_does_not_hide_a_later_attac
         await w.feed([_line(s) for s in range(5)])
         _, real = sorted(w.db.get_threats(), key=lambda t: t.id)
         assert real.status is ThreatStatus.open
-        assert real.auto_block_at - real.timestamp == timedelta(hours=3)
+        assert _has_full_delay(real)
 
     run(scenario)
 

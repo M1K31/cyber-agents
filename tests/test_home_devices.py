@@ -5,9 +5,10 @@ import asyncio
 from datetime import datetime, timedelta
 
 import pytest
+from fake_clock import FakeClock
 from test_router_log_feed import _line, run  # noqa: F401 (run is a fixture)
 
-from daemon import db, ecosystem_bridge, recon, syslog_parser
+from daemon import ecosystem_bridge, recon
 from daemon.detection import BruteForceDetector
 from daemon.models import AttackerProfile, EventType, LogEvent, Severity, ThreatEvent, ThreatStatus
 from daemon.notifications import format_threat_message
@@ -19,22 +20,9 @@ INTERNET = ["45.227.253.13", "172.15.0.1", "172.32.0.1", "192.169.1.1", "100.64.
 NOTE = "Home devices are not blocked automatically"
 
 
-class _Clock(datetime):
-    """A date well after the sample lines, whose time has no year, so that their deadlines have passed."""
-
-    @classmethod
-    def now(cls, tz=None):
-        return cls(2026, 6, 1, 12, tzinfo=tz)
-
-    @classmethod
-    def utcnow(cls):
-        return cls.now()
-
-
 @pytest.fixture(autouse=True)
-def _fixed_date(monkeypatch):
-    monkeypatch.setattr(syslog_parser, "datetime", _Clock)
-    monkeypatch.setattr(db, "datetime", _Clock)
+def clock(monkeypatch):
+    return FakeClock(monkeypatch, 2026, 6, 1, 12)
 
 
 def _sign_ins(kind: str, ip: str) -> list[str]:
@@ -80,13 +68,16 @@ class _Respond:
     ("brute_force_burst", Severity.HIGH), ("brute_force_slow", Severity.HIGH), ("brute_force_success", Severity.CRITICAL),
 ])
 @pytest.mark.parametrize("ip, home", [(ip, True) for ip in HOME] + [(ip, False) for ip in INTERNET])
-def test_only_internet_addresses_are_blocked_automatically(run, monkeypatch, ip, home, kind, severity, from_aegissiem):  # noqa: F811
+def test_only_internet_addresses_are_blocked_automatically(run, monkeypatch, clock, ip, home, kind, severity, from_aegissiem):  # noqa: F811
     async def scenario(w):
         respond = _Respond(w, monkeypatch)
-        if from_aegissiem:
-            await w.feed(_sign_ins(kind, ip))
-        else:
-            w.direct(*_sign_ins(kind, ip))
+        for n, line in enumerate(_sign_ins(kind, ip)):
+            if from_aegissiem:
+                await w.feed([line], batch_id=str(n))
+            else:
+                w.direct(line)
+            clock.advance(**({"hours": 1} if kind == "brute_force_slow" else {"seconds": 1}))
+        clock.advance(hours=3)
         await respond.settle()
 
         [threat] = w.db.get_threats()
@@ -101,7 +92,7 @@ def test_only_internet_addresses_are_blocked_automatically(run, monkeypatch, ip,
     run(scenario)
 
 
-def test_escalation_honeypots_and_approvals_do_not_block_a_home_device_or_its_neighbours(run, monkeypatch):  # noqa: F811
+def test_escalation_honeypots_and_approvals_do_not_block_a_home_device_or_its_neighbours(run, monkeypatch, clock):  # noqa: F811
     class Honeypot:
         levels = []
 
@@ -127,6 +118,7 @@ def test_escalation_honeypots_and_approvals_do_not_block_a_home_device_or_its_ne
         assert not [a for a in approvals if "block" in a.action]
         for approval in approvals:
             w.pipeline.approval_manager.approve(approval.id)
+        clock.advance(days=2)
         await respond.settle()
         assert (respond.router, w.db.get_blocked_ips()) == ([], [])
 
@@ -145,10 +137,10 @@ def test_a_home_device_can_be_blocked_by_hand(run, monkeypatch):  # noqa: F811
     run(scenario)
 
 
-def test_an_alert_stored_with_a_deadline_before_the_update_is_not_blocked(run, monkeypatch):  # noqa: F811
+def test_an_alert_stored_with_a_deadline_before_the_update_is_not_blocked(run, monkeypatch, clock):  # noqa: F811
     async def scenario(w):
         respond = _Respond(w, monkeypatch)
-        overdue = _Clock.utcnow() - timedelta(minutes=5)
+        overdue = clock.naive_utc - timedelta(minutes=5)
         for ip, kind in [(HOME[0], "brute_force_burst"), (HOME[1], "another_rule"), (INTERNET[0], "brute_force_burst")]:
             w.db.insert_threat(ThreatEvent(timestamp=overdue, threat_type=kind, source_ip=ip, auto_block_at=overdue))
         await respond.settle()
@@ -205,7 +197,7 @@ def _signs_in_after(*failures, ip=INTERNET[0]):
     for count in failures:
         for kind in [EventType.LOGIN_FAIL] * count + [EventType.LOGIN_SUCCESS]:
             at += timedelta(seconds=1)
-            raised.append(detector.process(LogEvent(timestamp=at, source="HTTPD", message="", source_ip=ip, event_type=kind)))
+            raised.append(detector.process(LogEvent(timestamp=at, received_at=at, source="HTTPD", message="", source_ip=ip, event_type=kind)))
     return [t.threat_type for t in raised if t]
 
 

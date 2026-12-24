@@ -11,7 +11,9 @@ let pollTimer = null;
 function timeAgo(dateStr) {
     if (!dateStr) return '--';
     const now = Date.now();
-    const then = new Date(dateStr).getTime();
+    // The daemon stores UTC without saying so; the browser would take that for local time.
+    const hasZone = /(Z|[+-]\d\d:?\d\d)$/i.test(dateStr);
+    const then = new Date(hasZone ? dateStr : dateStr + 'Z').getTime();
     if (isNaN(then)) return dateStr;
     const seconds = Math.floor((now - then) / 1000);
     if (seconds < 60) return seconds + 's ago';

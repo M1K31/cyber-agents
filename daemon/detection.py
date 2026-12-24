@@ -8,6 +8,7 @@ from typing import Optional
 
 from .db import Database
 from .models import (
+    AUTO_BLOCK_DELAY,
     AttackerProfile,
     EscalationLevel,
     EventType,
@@ -92,12 +93,12 @@ class BruteForceDetector:
         max_failures: int = 5,
         window: int = 3600,
         slow_threshold: int = 10,
-        auto_block_delay: int = 10800,
+        auto_block_delay: timedelta = AUTO_BLOCK_DELAY,
     ):
         self.max_failures = max_failures
         self.window = window  # seconds
         self.slow_threshold = slow_threshold
-        self.auto_block_delay = auto_block_delay  # seconds
+        self.auto_block_delay = auto_block_delay
         self._failures: dict[str, list[datetime]] = {}
         self._total_failures: dict[str, int] = {}
         self._since_success: dict[str, int] = {}
@@ -107,8 +108,8 @@ class BruteForceDetector:
         cutoff = now - timedelta(seconds=self.window)
         self._failures[ip] = [t for t in self._failures.get(ip, []) if t > cutoff]
 
-    def _threat(self, event: LogEvent, threat_type: str, severity: Severity, delay: int) -> ThreatEvent:
-        """A threat whose address is blocked after ``delay`` seconds, unless it is a home device."""
+    def _threat(self, event: LogEvent, threat_type: str, severity: Severity, delay: timedelta) -> ThreatEvent:
+        """A threat whose address is blocked ``delay`` after the line arrived, unless it is a home device."""
         threat = ThreatEvent(
             timestamp=event.timestamp,
             router_name=event.router or event.source,
@@ -118,7 +119,7 @@ class BruteForceDetector:
             raw_log=event.raw_line,
         )
         if not threat.home_device:
-            threat.auto_block_at = event.timestamp + timedelta(seconds=delay)
+            threat.auto_block_at = event.received_at + delay
         return threat
 
     def process(self, event: LogEvent) -> Optional[ThreatEvent]:
@@ -126,7 +127,7 @@ class BruteForceDetector:
         if not ip:
             return None
 
-        now = event.timestamp
+        now = event.received_at
 
         if event.event_type == EventType.LOGIN_SUCCESS:
             # Several failures, then a success = brute force success. After fewer, the
@@ -135,7 +136,7 @@ class BruteForceDetector:
                 self._failures.pop(ip, None)
                 self._total_failures.pop(ip, None)
                 self._alerted.discard(ip)
-                return self._threat(event, "brute_force_success", Severity.CRITICAL, 0)
+                return self._threat(event, "brute_force_success", Severity.CRITICAL, timedelta(0))
             return None
 
         if event.event_type not in (EventType.LOGIN_FAIL, EventType.CAPTCHA_ERROR):
@@ -193,14 +194,14 @@ class DeauthDetector:
             if reason in msg_lower:
                 return None
 
-        now = event.timestamp
+        now = event.received_at
         self._events.setdefault(mac, []).append(now)
         self._prune(mac, now)
 
         if len(self._events[mac]) >= self.rate_threshold:
             self._events[mac] = []  # Reset after alert
             return ThreatEvent(
-                timestamp=now,
+                timestamp=event.timestamp,
                 router_name=event.router or event.source,
                 threat_type="deauth_flood",
                 source_ip=None,
@@ -217,9 +218,11 @@ class DNSRebindDetector:
     """Detects DNS rebinding attempts, filtering known benign sources."""
 
     WHITELIST = {"chromecast", "google", "localhost"}
+    REPEAT_AFTER = timedelta(days=1)
+    MAX_SEEN = 1000
 
     def __init__(self):
-        self._seen: set[str] = set()
+        self._seen: dict[str, datetime] = {}  # message -> when it was reported, oldest first
 
     def process(self, event: LogEvent) -> Optional[ThreatEvent]:
         if event.event_type != EventType.DNS_REBIND:
@@ -230,11 +233,14 @@ class DNSRebindDetector:
             if safe in msg_lower:
                 return None
 
-        # Deduplicate by timestamp+message
-        dedup_key = f"{event.timestamp.isoformat()}:{event.message}"
-        if dedup_key in self._seen:
+        # The router repeats the line at every lookup: report each name once a day
+        reported = self._seen.get(event.message)
+        if reported is not None and abs(event.received_at - reported) < self.REPEAT_AFTER:
             return None
-        self._seen.add(dedup_key)
+        self._seen.pop(event.message, None)
+        if len(self._seen) >= self.MAX_SEEN:
+            self._seen.pop(next(iter(self._seen)))
+        self._seen[event.message] = event.received_at
 
         return ThreatEvent(
             timestamp=event.timestamp,
@@ -295,7 +301,7 @@ class DetectionEngine:
             return
 
         profile = self.db.get_profile_by_ip(ip)
-        now = event.timestamp
+        now = event.received_at
 
         if profile is None:
             # Compute /24 subnet

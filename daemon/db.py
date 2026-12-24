@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Optional
 
 from .models import (
+    AUTO_BLOCK_DELAY,
     Approval,
     AttackerProfile,
     BlockedIP,
@@ -18,6 +19,7 @@ from .models import (
     Severity,
     ThreatEvent,
     ThreatStatus,
+    utc_now,
 )
 
 DEFAULT_DB_PATH = Path.home() / ".aegissiem-daemon" / "aegissiem.db"
@@ -34,6 +36,28 @@ class Database:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self._init_tables()
+        self._upgrade()
+
+    def _upgrade(self) -> None:
+        """Adjust, once, what older versions stored.
+
+        They counted the time to an automatic block from the router's local time but
+        compared it with UTC, so an address could be blocked hours too early. Alerts
+        that are still open get the full delay from now.
+        """
+        if self._schema_version() >= 1:
+            return
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            if self._schema_version() < 1:
+                self.conn.execute(
+                    "UPDATE threats SET auto_block_at = ? WHERE status = 'open' AND auto_block_at IS NOT NULL",
+                    ((utc_now() + AUTO_BLOCK_DELAY).isoformat(),),
+                )
+                self.conn.execute("PRAGMA user_version = 1")
+
+    def _schema_version(self) -> int:
+        return self.conn.execute("PRAGMA user_version").fetchone()[0]
 
     def _init_tables(self):
         cur = self.conn.cursor()
