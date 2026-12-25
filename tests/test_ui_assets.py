@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import shutil
+import subprocess
 from pathlib import Path
 
+import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from daemon import ecosystem_bridge
@@ -108,3 +112,26 @@ def test_dashboard_action_buttons_meet_text_contrast():
         assert ratio >= 4.5, f".{name}: {ratio:.2f}:1"
         checked += 1
     assert checked >= 5  # block, resolve, unblock, approve, deny
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs Node.js")
+@pytest.mark.parametrize("state, expected", [
+    ({"last_received_from": "aegissiem"}, "is missing or cannot be watched. It is not needed while AegisSIEM"),
+    ({"last_received_from": "file"}, "from the log file. The log file /x/syslog is missing or cannot be watched."),
+    ({"last_received_at": None}, "The log file /x/syslog is missing or cannot be watched."),
+    ({"last_received_from": "aegissiem", "available": True}, None),
+    ({"last_received_from": "aegissiem", "source": "udp"}, None),
+])
+def test_the_dashboard_says_when_the_log_file_cannot_be_watched(state, expected):
+    logs = {"source": "file", "path": "/x/syslog", "available": False, "since": "", "last_received_at": "now", **state}
+    source = (REPO / "dashboard" / "app.js").read_text(encoding="utf-8")
+    functions = "".join(
+        "function " + name + source.split("function " + name)[1].split("\n}\n")[0] + "\n}\n"
+        for name in ("sourceName", "routerLogStatus")
+    )
+    script = f"var timeAgo = function() {{ return 'just now'; }};{functions}console.log(routerLogStatus({json.dumps(logs)}))"
+    text = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True, timeout=20).stdout
+    if expected:
+        assert expected in text
+    else:
+        assert "cannot be watched" not in text

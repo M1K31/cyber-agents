@@ -8,6 +8,7 @@ from typing import Optional
 
 from .db import Database
 from .models import (
+    AUTO_BLOCK_DELAY,
     AttackerProfile,
     EscalationLevel,
     EventType,
@@ -15,6 +16,7 @@ from .models import (
     Severity,
     ThreatEvent,
 )
+from .syslog_parser import dns_rebind_name
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +82,10 @@ def check_escalation(db: Database, ip: str) -> Optional[EscalationLevel]:
 
 # ── Brute Force Detector ───────────────────────────────────────────
 
+# Fewer failures before a sign-in are somebody mistyping their password
+MIN_FAILURES_BEFORE_SUCCESS = 3
+
+
 class BruteForceDetector:
     """Detects brute force login attempts using sliding windows."""
 
@@ -88,42 +94,50 @@ class BruteForceDetector:
         max_failures: int = 5,
         window: int = 3600,
         slow_threshold: int = 10,
-        auto_block_delay: int = 10800,
+        auto_block_delay: timedelta = AUTO_BLOCK_DELAY,
     ):
         self.max_failures = max_failures
         self.window = window  # seconds
         self.slow_threshold = slow_threshold
-        self.auto_block_delay = auto_block_delay  # seconds
+        self.auto_block_delay = auto_block_delay
         self._failures: dict[str, list[datetime]] = {}
         self._total_failures: dict[str, int] = {}
+        self._since_success: dict[str, int] = {}
         self._alerted: set[str] = set()
 
     def _prune(self, ip: str, now: datetime):
         cutoff = now - timedelta(seconds=self.window)
         self._failures[ip] = [t for t in self._failures.get(ip, []) if t > cutoff]
 
+    def _threat(self, event: LogEvent, threat_type: str, severity: Severity, delay: timedelta) -> ThreatEvent:
+        """A threat whose address is blocked ``delay`` after the line arrived, unless it is a home device."""
+        threat = ThreatEvent(
+            timestamp=event.timestamp,
+            router_name=event.router or event.source,
+            threat_type=threat_type,
+            source_ip=event.source_ip,
+            severity=severity,
+            raw_log=event.raw_line,
+        )
+        if not threat.home_device:
+            threat.auto_block_at = event.received_at + delay
+        return threat
+
     def process(self, event: LogEvent) -> Optional[ThreatEvent]:
         ip = event.source_ip
         if not ip:
             return None
 
-        now = event.timestamp
+        now = event.received_at
 
         if event.event_type == EventType.LOGIN_SUCCESS:
-            # Success from a previously-failed IP = brute force success
-            if ip in self._failures and self._failures[ip]:
+            # Several failures, then a success = brute force success. After fewer, the
+            # other counts stay: a success must not hide the guessing around it.
+            if self._since_success.pop(ip, 0) >= MIN_FAILURES_BEFORE_SUCCESS:
                 self._failures.pop(ip, None)
                 self._total_failures.pop(ip, None)
                 self._alerted.discard(ip)
-                return ThreatEvent(
-                    timestamp=now,
-                    router_name=event.source,
-                    threat_type="brute_force_success",
-                    source_ip=ip,
-                    severity=Severity.CRITICAL,
-                    raw_log=event.raw_line,
-                    auto_block_at=now,  # Immediate
-                )
+                return self._threat(event, "brute_force_success", Severity.CRITICAL, timedelta(0))
             return None
 
         if event.event_type not in (EventType.LOGIN_FAIL, EventType.CAPTCHA_ERROR):
@@ -132,6 +146,7 @@ class BruteForceDetector:
         # Track failure
         self._failures.setdefault(ip, []).append(now)
         self._total_failures[ip] = self._total_failures.get(ip, 0) + 1
+        self._since_success[ip] = self._since_success.get(ip, 0) + 1
         self._prune(ip, now)
 
         burst_count = len(self._failures[ip])
@@ -140,28 +155,12 @@ class BruteForceDetector:
         # Burst detection: N failures within window
         if burst_count >= self.max_failures and ip not in self._alerted:
             self._alerted.add(ip)
-            return ThreatEvent(
-                timestamp=now,
-                router_name=event.source,
-                threat_type="brute_force_burst",
-                source_ip=ip,
-                severity=Severity.HIGH,
-                raw_log=event.raw_line,
-                auto_block_at=now + timedelta(seconds=self.auto_block_delay),
-            )
+            return self._threat(event, "brute_force_burst", Severity.HIGH, self.auto_block_delay)
 
         # Slow brute force detection
         if total >= self.slow_threshold and f"{ip}_slow" not in self._alerted:
             self._alerted.add(f"{ip}_slow")
-            return ThreatEvent(
-                timestamp=now,
-                router_name=event.source,
-                threat_type="brute_force_slow",
-                source_ip=ip,
-                severity=Severity.HIGH,
-                raw_log=event.raw_line,
-                auto_block_at=now + timedelta(seconds=self.auto_block_delay),
-            )
+            return self._threat(event, "brute_force_slow", Severity.HIGH, self.auto_block_delay)
 
         return None
 
@@ -196,15 +195,15 @@ class DeauthDetector:
             if reason in msg_lower:
                 return None
 
-        now = event.timestamp
+        now = event.received_at
         self._events.setdefault(mac, []).append(now)
         self._prune(mac, now)
 
         if len(self._events[mac]) >= self.rate_threshold:
             self._events[mac] = []  # Reset after alert
             return ThreatEvent(
-                timestamp=now,
-                router_name=event.source,
+                timestamp=event.timestamp,
+                router_name=event.router or event.source,
                 threat_type="deauth_flood",
                 source_ip=None,
                 severity=Severity.HIGH,
@@ -220,9 +219,11 @@ class DNSRebindDetector:
     """Detects DNS rebinding attempts, filtering known benign sources."""
 
     WHITELIST = {"chromecast", "google", "localhost"}
+    REPEAT_AFTER = timedelta(days=1)
+    MAX_SEEN = 1000
 
     def __init__(self):
-        self._seen: set[str] = set()
+        self._seen: dict[str, datetime] = {}  # name -> when it was reported, oldest first
 
     def process(self, event: LogEvent) -> Optional[ThreatEvent]:
         if event.event_type != EventType.DNS_REBIND:
@@ -233,15 +234,19 @@ class DNSRebindDetector:
             if safe in msg_lower:
                 return None
 
-        # Deduplicate by timestamp+message
-        dedup_key = f"{event.timestamp.isoformat()}:{event.message}"
-        if dedup_key in self._seen:
+        # The router repeats the line at every lookup: report each name once a day
+        name = dns_rebind_name(event.message)
+        reported = self._seen.get(name)
+        if reported is not None and abs(event.received_at - reported) < self.REPEAT_AFTER:
             return None
-        self._seen.add(dedup_key)
+        self._seen.pop(name, None)
+        if len(self._seen) >= self.MAX_SEEN:
+            self._seen.pop(next(iter(self._seen)))
+        self._seen[name] = event.received_at
 
         return ThreatEvent(
             timestamp=event.timestamp,
-            router_name=event.source,
+            router_name=event.router or event.source,
             threat_type="dns_rebind",
             source_ip=event.source_ip,
             severity=Severity.MEDIUM,
@@ -256,29 +261,38 @@ class DetectionEngine:
 
     def __init__(self, db: Database):
         self.db = db
-        self.brute_force = BruteForceDetector()
-        self.deauth = DeauthDetector()
-        self.dns_rebind = DNSRebindDetector()
+        self._detectors: dict[str, tuple] = {}
 
-    def process_event(self, event: LogEvent) -> list[ThreatEvent]:
+    def process_event(self, event: LogEvent, source: str = "", *, is_new: bool = True) -> list[ThreatEvent]:
         """Process a log event through all detectors.
+
+        Each ``source`` of log lines has detectors of its own. Lines sent over UDP can
+        be forged, and must not change what is detected in lines from elsewhere.
+        ``is_new`` is False for another source's copy of a line that already counted
+        towards the attacker's profile.
 
         Returns list of generated threat events.
         """
         threats: list[ThreatEvent] = []
 
-        for detector in (self.brute_force, self.deauth, self.dns_rebind):
+        if source not in self._detectors:
+            self._detectors[source] = (BruteForceDetector(), DeauthDetector(), DNSRebindDetector())
+        for detector in self._detectors[source]:
             threat = detector.process(event)
             if threat:
                 threats.append(threat)
 
         # Update attacker profile for events with source IPs
-        if event.source_ip and event.event_type in (
+        if is_new and event.source_ip and event.event_type in (
             EventType.LOGIN_FAIL,
             EventType.CAPTCHA_ERROR,
             EventType.LOGIN_SUCCESS,
         ):
-            self._update_profile(event)
+            try:
+                self._update_profile(event)
+            except Exception:
+                # Still report the threat. The event may hold private data, so it is not logged.
+                logger.exception("Could not update an attacker profile")
 
         return threats
 
@@ -289,7 +303,7 @@ class DetectionEngine:
             return
 
         profile = self.db.get_profile_by_ip(ip)
-        now = event.timestamp
+        now = event.received_at
 
         if profile is None:
             # Compute /24 subnet

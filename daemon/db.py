@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Optional
 
 from .models import (
+    AUTO_BLOCK_DELAY,
     Approval,
     AttackerProfile,
     BlockedIP,
@@ -18,6 +19,7 @@ from .models import (
     Severity,
     ThreatEvent,
     ThreatStatus,
+    utc_now,
 )
 
 DEFAULT_DB_PATH = Path.home() / ".aegissiem-daemon" / "aegissiem.db"
@@ -34,6 +36,28 @@ class Database:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self._init_tables()
+        self._upgrade()
+
+    def _upgrade(self) -> None:
+        """Adjust, once, what older versions stored.
+
+        They counted the time to an automatic block from the router's local time but
+        compared it with UTC, so an address could be blocked hours too early. Alerts
+        that are still open get the full delay from now.
+        """
+        if self._schema_version() >= 1:
+            return
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            if self._schema_version() < 1:
+                self.conn.execute(
+                    "UPDATE threats SET auto_block_at = ? WHERE status = 'open' AND auto_block_at IS NOT NULL",
+                    ((utc_now() + AUTO_BLOCK_DELAY).isoformat(),),
+                )
+                self.conn.execute("PRAGMA user_version = 1")
+
+    def _schema_version(self) -> int:
+        return self.conn.execute("PRAGMA user_version").fetchone()[0]
 
     def _init_tables(self):
         cur = self.conn.cursor()
@@ -147,24 +171,26 @@ class Database:
     # ── Log Events ──────────────────────────────────────────────────
 
     def insert_log_event(self, event: LogEvent) -> int:
-        cur = self.conn.execute(
-            """INSERT INTO log_events (timestamp, source, message, event_type, source_ip, mac_address, raw_line)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (
-                event.timestamp.isoformat(),
-                event.source,
-                event.message,
-                event.event_type.value,
-                event.source_ip,
-                event.mac_address,
-                event.raw_line,
-            ),
-        )
-        self.conn.commit()
-        self._trim_log_ring()
+        # Undone as a whole if it fails, so that trying again does not store it twice.
+        with self.conn:
+            cur = self.conn.execute(
+                """INSERT INTO log_events (timestamp, source, message, event_type, source_ip, mac_address, raw_line)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    event.timestamp.isoformat(),
+                    event.source,
+                    event.message,
+                    event.event_type.value,
+                    event.source_ip,
+                    event.mac_address,
+                    event.raw_line,
+                ),
+            )
+            self._trim_log_ring()
         return cur.lastrowid  # type: ignore[return-value]
 
     def _trim_log_ring(self):
+        """Remove the oldest lines above the limit. The caller commits."""
         count = self.conn.execute("SELECT COUNT(*) FROM log_events").fetchone()[0]
         if count > LOG_RING_SIZE:
             excess = count - LOG_RING_SIZE
@@ -172,7 +198,6 @@ class Database:
                 "DELETE FROM log_events WHERE id IN (SELECT id FROM log_events ORDER BY id ASC LIMIT ?)",
                 (excess,),
             )
-            self.conn.commit()
 
     def get_recent_log_events(self, limit: int = 100) -> list[LogEvent]:
         rows = self.conn.execute(
@@ -251,6 +276,33 @@ class Database:
             (status.value, threat_id),
         )
         self.conn.commit()
+
+    def correct_threat(self, threat_id: int, threat: ThreatEvent) -> bool:
+        """Replace the details of a stored threat with those of ``threat``.
+
+        Does nothing and returns False if the stored threat no longer protects
+        against this attack: it was dealt with, its address is not blocked any more,
+        or its automatic block was called off because of an event at another time.
+        """
+        deadline = threat.auto_block_at.isoformat() if threat.auto_block_at else None
+        with self.conn:
+            cur = self.conn.execute(
+                """UPDATE threats SET timestamp = :time, router_name = :router, raw_log = :log,
+                       auto_block_at = CASE WHEN auto_block_at IS NULL THEN NULL ELSE :deadline END
+                   WHERE id = :id
+                       AND (auto_block_at IS NOT NULL OR :deadline IS NULL OR timestamp = :time)
+                       AND (status = 'open' OR (status = 'blocked' AND EXISTS (
+                           SELECT 1 FROM blocked_ips
+                           WHERE blocked_ips.ip = threats.source_ip AND unblocked_at IS NULL)))""",
+                {
+                    "time": threat.timestamp.isoformat(),
+                    "router": threat.router_name,
+                    "log": threat.raw_log,
+                    "deadline": deadline,
+                    "id": threat_id,
+                },
+            )
+        return cur.rowcount > 0
 
     def clear_auto_block_deadline(self, threat_id: int) -> None:
         """Remove a threat's auto-block deadline.

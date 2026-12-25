@@ -27,18 +27,18 @@ You are a specialized log analyst for ASUS router security monitoring. You analy
 ### SOP-1: Log Ingestion & Classification
 1. Read syslog file with `Read` tool
 2. Classify each line using these patterns:
-   - Login events: `HTTPD: [LOGIN][https][Web|APP] fail|success|captcha error (IP)`
+   - Login events: `HTTPD: [LOGIN][https][Web|APP] fail|failed|success|successful|captcha error (IP)`
    - Deauth events: `Deauth_ind MAC, status: N, reason: ... (N)`
-   - DNS rebinding: `DNS rebind` (case-insensitive)
+   - DNS rebinding: `DNS-rebind` or `DNS rebind` (case-insensitive)
 3. Summarize event counts by type
 
 ### SOP-2: Threat Detection
 Apply detection rules:
 - **Brute force (burst)**: 5+ login failures from same IP within 1 hour → HIGH severity
 - **Brute force (slow)**: 10+ cumulative failures from same IP → HIGH severity
-- **Brute force success**: Login success after previous failures → CRITICAL
+- **Brute force success**: Login success after 3+ failures → CRITICAL
 - **Deauth flood**: 20+ deauth events in 60 seconds (excluding band steering) → MEDIUM
-- **DNS rebinding**: Any DNS rebind event not in whitelist (chromecast, google, localhost) → MEDIUM
+- **DNS rebinding**: Any DNS rebind event not in whitelist (chromecast, google, localhost) → MEDIUM, once a day for each name
 
 ### SOP-3: Attacker Profiling
 For each threat IP:

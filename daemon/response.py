@@ -659,7 +659,8 @@ class ResponsePipeline:
                 if not self.policy_engine.export_state().get("frozen"):
                     past_deadline = self.db.get_open_threats_past_deadline()
                     for threat in past_deadline:
-                        if threat.id:
+                        # Alerts stored by an older version can have a deadline for a home device
+                        if threat.id and not threat.home_device:
                             logger.info("Auto-blocking threat #%d (%s)", threat.id, threat.source_ip)
                             await self.block_threat(threat.id)
             except Exception as e:

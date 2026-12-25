@@ -184,6 +184,13 @@ main {
     color: var(--text-secondary);
 }
 
+.section-note {
+    margin-bottom: 1rem;
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+}
+
 .setting-label {
     font-weight: 600;
     color: var(--text-primary);

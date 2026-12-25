@@ -49,7 +49,7 @@ async def _post(client, path, **body):
         return resp.status, await resp.json()
 
 
-def _run_daemon(eco_env, monkeypatch, scenario):
+def _run_daemon(eco_env, monkeypatch, scenario, **extra_settings):
     """Start the whole daemon on a free port, run ``scenario(client)`` against it, and stop it."""
     handlers = {}
     runners = []
@@ -69,7 +69,8 @@ def _run_daemon(eco_env, monkeypatch, scenario):
             handlers[signal.SIGTERM]()
 
     done = []
-    settings = {"db_path": str(eco_env / "aegissiem.db"), "syslog_mode": "off", "api_port": 0}
+    settings = {"db_path": str(eco_env / "aegissiem.db"), "syslog_mode": "off", "api_port": 0,
+                **extra_settings}
     monkeypatch.setattr(daemon_mod, "load_config", lambda: settings)
     monkeypatch.setattr(daemon_mod, "write_threat_json", lambda *a, **k: None)
     monkeypatch.setattr(daemon_mod.web, "AppRunner", Runner)

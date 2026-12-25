@@ -48,9 +48,11 @@ You can also give the address of a single interface. The daemon then listens on 
 
 The UDP syslog listener and the honeypots are not affected: routers and scanners must be able to reach them, so they always listen on all interfaces.
 
-### Syslog Input
+### Router Logs
 
-Set in `~/.aegissiem-daemon/config.yml`:
+**With AegisSIEM and the ecosystem Hub, there is nothing to set up.** While all three are running, AegisSIEM sends the security events in your router's logs here through the Hub: sign-ins to the router (failed, blocked by captcha, and successful), Wi-Fi deauthentication and DNS rebinding.
+
+**Without AegisSIEM**, let the daemon read the logs itself. Set this in `~/.aegissiem-daemon/config.yml` and restart the daemon:
 
 ```yaml
 syslog_mode: file                # "file" (default) or "udp"
@@ -59,6 +61,21 @@ syslog_udp_port: 514             # udp mode: the port your router sends to
 ```
 
 In file mode the daemon reads lines added after it starts, and keeps following the log when it is rotated or truncated.
+
+You can use both. An event that arrives directly and from AegisSIEM within an hour counts once.
+
+The dashboard shows above the **Threats** table when the last log line arrived and where it came from. If it says that no router logs have been received yet, an empty table does not mean that all is clear. This starts again each time the daemon restarts. AegisSIEM sends security events only, so on a quiet network it can take a while for the first one to arrive. The same details are under `router_logs` in `/api/status`. There, `receiving` says whether lines arrive from any source, while `source`, `path`, `port` and `available` describe only the daemon's own log file or UDP port.
+
+DNS rebinding raises one alert a day for each name, however often the router repeats the line.
+
+### Failed Router Sign-Ins
+
+Five failed sign-ins to the router within an hour, or ten in total, raise a HIGH alert. A successful sign-in after three or more failures raises a CRITICAL one. One or two mistyped passwords raise nothing.
+
+- **Addresses on the internet** are blocked automatically: three hours after a HIGH alert, and at once after a CRITICAL one. To stop a block, resolve the alert within the three hours. They are counted from the moment the log line arrives, so a wrong clock in the router does not change them. When you update from an older version, alerts that are still open get three hours from the first start.
+- **Devices on your home network** are never blocked automatically because of these alerts. The alert has the same severity and says so. You can still block the device yourself with **Block** in the **Threats** table.
+
+Home addresses are private, link-local and loopback ones, such as `192.168.x.x`, `10.x.x.x`, `fd..` and `fe80..`. A device at home that reaches the router with a public IPv6 address cannot be told apart from one on the internet, and is treated like one.
 
 ### GeoIP Lookups (Optional)
 
@@ -96,6 +113,7 @@ The daemon hosts a real-time SOC triage dashboard on port **8088**:
 - **Apple HIG Web Components**:
   - `<ecosystem-policy-bar>`: Displays current policy posture (`normal`, `incident`, `emergency`, `survival`, `freeze`).
   - `<ecosystem-override-modal>`: Allows authenticated administrators to request situational exceptions or temporary policy bypasses.
+- **Router Log Status**: Shows when the last router log line arrived and where it came from, or that none has arrived yet.
 - **GeoIP Lookups Switch**: Turns ip-api.com lookups for attacker profiles on or off. Off by default; needs a 6-digit code to change.
 - **Two-Factor Step-Up Authentication**:
   - Click **Setup 2FA** to generate a local RFC 6238 TOTP seed.

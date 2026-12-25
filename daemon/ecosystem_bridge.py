@@ -8,6 +8,9 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
+from .models import HOME_DEVICE_NOTE
+from .router_logs import ROUTER_LOG_EVENT
+
 logger = logging.getLogger(__name__)
 
 _active_hub: Any = None
@@ -232,6 +235,7 @@ async def start_daemon_hub(api_port: int) -> Any:
         role=os.environ.get("ECOSYSTEM_HUB_ROLE", "join"),
         health_endpoint="/api/status",
         capabilities=build_cyber_agents_capabilities(),
+        subscriptions=[ROUTER_LOG_EVENT],
     )
     try:
         mode = await hub.start()
@@ -272,6 +276,8 @@ async def publish_threat_notification(threat: Any, *, hub: Any = None) -> dict[s
     router_name = getattr(threat, "router_name", None) or "N/A"
     title = f"AegisSIEM {sev.upper()} Threat: {threat_type}"
     body = f"Type: {threat_type} | Source IP: {source_ip} | Router: {router_name}"
+    if getattr(threat, "home_device", False) is True:
+        body += f" | {HOME_DEVICE_NOTE}"
     return await target_hub.notify(
         "notify.security",
         sev,
