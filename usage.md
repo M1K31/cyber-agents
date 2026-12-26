@@ -113,6 +113,8 @@ The daemon hosts a real-time SOC triage dashboard on port **8088**:
 - **Apple HIG Web Components**:
   - `<ecosystem-policy-bar>`: Displays current policy posture (`normal`, `incident`, `emergency`, `survival`, `freeze`).
   - `<ecosystem-override-modal>`: Allows authenticated administrators to request situational exceptions or temporary policy bypasses.
+    - **Restrictions: Off** does not switch Cyber Agents off. It lets the daemon act without asking for confirmation, so a block stays until you remove it instead of ending after 24 hours. Only **Freeze** stops it from blocking.
+    - A Freeze in the ecosystem Hub also freezes this daemon. **Restrictions: Off** in the Hub does not change it; set that in this dashboard.
 - **Router Log Status**: Shows when the last router log line arrived and where it came from, or that none has arrived yet.
 - **GeoIP Lookups Switch**: Turns ip-api.com lookups for attacker profiles on or off. Off by default; needs a 6-digit code to change.
 - **Two-Factor Step-Up Authentication**:
