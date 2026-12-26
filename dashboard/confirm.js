@@ -43,6 +43,10 @@
     'use strict';
 
     if (window.confirmAction) return;
+    // Without native modal dialogs, leave the API out: callers then fall back
+    // to the browser's own confirm().
+    if (typeof HTMLDialogElement !== 'function'
+        || typeof HTMLDialogElement.prototype.showModal !== 'function') return;
 
     var dialog = null;
     var titleEl = null;
@@ -152,6 +156,9 @@
                 initiatedCloses -= 1;
                 return;
             }
+            // Open again already: this event belongs to an earlier request that
+            // has been settled, not to the one on screen.
+            if (dialog.open) return;
             if (!resolver) return;
             if (busy) {
                 // An async onConfirm is in flight. Do NOT settle here: the
@@ -208,13 +215,6 @@
             })
             .catch(function (err) {
                 if (myId !== activeId || !busy) return;
-                if (dismissedWhileBusy) {
-                    // The dialog was closed out from under us (a native close
-                    // while busy): there is nowhere to show the error or retry,
-                    // so settle false rather than leave the caller hanging.
-                    finishActive(false);
-                    return;
-                }
                 if (err && err.dismiss) {
                     // The caller marked this failure as one that can't be fixed
                     // inside the modal (e.g. a step-up code the operator must
@@ -225,6 +225,13 @@
                     var after = (typeof err.afterDismiss === 'function') ? err.afterDismiss : null;
                     finishActive(false);
                     if (after) { try { after(); } catch (e) {} }
+                    return;
+                }
+                if (dismissedWhileBusy) {
+                    // The dialog was closed out from under us (a native close
+                    // while busy): there is nowhere to show the error or retry,
+                    // so settle false rather than leave the caller hanging.
+                    finishActive(false);
                     return;
                 }
                 // Keep the dialog open so the user can retry or cancel.
