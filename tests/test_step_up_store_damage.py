@@ -29,7 +29,9 @@ def test_a_damaged_store_is_refused_and_freeze_still_works(eco_env):
                 assert str(store) not in detail
             assert store.read_text() == "{damaged"
 
-            assert (await client.post("/api/policy/freeze", json={})).status == 200
+            # A code sent along with an emergency Freeze must not stop it.
+            answer = await client.post("/api/policy/freeze", json={"totp_code": "123456"})
+            assert answer.status == 200, await answer.text()
             assert (await (await client.get("/api/policy/state")).json())["frozen"] is True
 
     try:

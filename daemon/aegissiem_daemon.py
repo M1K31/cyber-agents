@@ -509,14 +509,15 @@ def create_api(
     from ecosystem_auth.tokens import NonceStore, get_ecosystem_secret, verify_request
 
     step_up = step_up_auth or get_step_up_auth()
-    store_error = getattr(ecosystem_policy, "StepUpStoreError", ())  # absent before 0.4.2
+    # Empty with an ecosystem-policy older than 0.4.2, which does not have this error.
+    store_errors = tuple(filter(None, [getattr(ecosystem_policy, "StepUpStoreError", None)]))
 
     @web.middleware
     async def report_unusable_store(request: web.Request, handler: Any) -> web.StreamResponse:
         """Say how to recover when the second-factor file cannot be used."""
         try:
             return await handler(request)
-        except store_error as exc:
+        except store_errors as exc:
             logger.error("%s: %s", exc, step_up.store_path)
             detail = f"{exc}. Restore the file named in the log from a backup, or move it away to enroll again."
             return web.json_response({"detail": detail}, status=503)
@@ -872,7 +873,7 @@ def create_api(
         # operators got 401 even with a valid factor).
         try:
             auth_info = _authenticate_privileged(request, body)
-        except web.HTTPServiceUnavailable:
+        except (web.HTTPServiceUnavailable, *store_errors):
             # Freeze needs no sign-in on this machine, so it must not fail for one.
             if not _is_loopback_request(request):
                 raise
