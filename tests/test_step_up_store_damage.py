@@ -29,6 +29,14 @@ def test_a_damaged_store_is_refused_and_freeze_still_works(eco_env):
                 assert str(store) not in detail
             assert store.read_text() == "{damaged"
 
+            # Moving a file away that is only unreadable would throw good credentials away.
+            store.unlink()
+            store.mkdir()
+            answer = await client.post("/api/auth/step-up/totp/enroll", json={"operator_id": "admin"})
+            assert answer.status == 503, await answer.text()
+            detail = (await answer.json())["detail"]
+            assert "Try again" in detail and "move it away" not in detail
+
             # A code sent along with an emergency Freeze must not stop it.
             answer = await client.post("/api/policy/freeze", json={"totp_code": "123456"})
             assert answer.status == 200, await answer.text()

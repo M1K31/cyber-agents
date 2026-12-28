@@ -519,8 +519,10 @@ def create_api(
             return await handler(request)
         except store_errors as exc:
             logger.error("%s: %s", exc, step_up.store_path)
-            detail = f"{exc}. Restore the file named in the log from a backup, or move it away to enroll again."
-            return web.json_response({"detail": detail}, status=503)
+            hint = "Try again. If it keeps happening, check the file named in the log."
+            if "damaged" in str(exc):  # a locked or unreadable file still holds good credentials
+                hint = "Restore the file named in the log from a backup, or move it away to enroll again."
+            return web.json_response({"detail": f"{exc}. {hint}"}, status=503)
 
     app = web.Application(middlewares=[report_unusable_store])
     nonce_store = NonceStore(ttl_seconds=600)
