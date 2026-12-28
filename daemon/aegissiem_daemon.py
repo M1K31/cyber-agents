@@ -505,11 +505,24 @@ def create_api(
     )
 
     _ensure_ecosystem_paths()
+    import ecosystem_policy
     from ecosystem_auth.tokens import NonceStore, get_ecosystem_secret, verify_request
 
-    app = web.Application()
-    nonce_store = NonceStore(ttl_seconds=600)
     step_up = step_up_auth or get_step_up_auth()
+    store_error = getattr(ecosystem_policy, "StepUpStoreError", ())  # absent before 0.4.2
+
+    @web.middleware
+    async def report_unusable_store(request: web.Request, handler: Any) -> web.StreamResponse:
+        """Say how to recover when the second-factor file cannot be used."""
+        try:
+            return await handler(request)
+        except store_error as exc:
+            logger.error("%s: %s", exc, step_up.store_path)
+            detail = f"{exc}. Restore the file named in the log from a backup, or move it away to enroll again."
+            return web.json_response({"detail": detail}, status=503)
+
+    app = web.Application(middlewares=[report_unusable_store])
+    nonce_store = NonceStore(ttl_seconds=600)
     policy_engine = pipeline.policy_engine
     engine = engine or DetectionEngine(db)
     intake = intake or RouterLogIntake("off")
