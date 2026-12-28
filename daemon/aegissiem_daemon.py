@@ -1041,7 +1041,8 @@ def create_api(
         Requires a valid HMAC-signed ecosystem peer request (even on loopback) so
         that an unauthenticated local process or test run cannot freeze the live
         daemon. Resume is intentionally NOT auto-applied — leaving Freeze requires
-        operator step-up via /api/policy/resume.
+        operator step-up via /api/policy/resume. "Restrictions: Off" is not applied
+        either, and the hub is told so.
 
         Router logs may instead be signed as an event, which is how the Hub's bus
         delivers them. Sending such an event again does nothing: its batch is known.
@@ -1079,6 +1080,17 @@ def create_api(
             )
             logger.warning("Applied mesh Freeze from hub event '%s'", etype)
             return web.json_response({"status": "frozen"})
+        if etype == "policy.restrictions_changed":
+            # The Hub lists every app that answers with success as following its setting.
+            # This daemon keeps its own: a message from the network must not loosen its rules.
+            own = policy_engine.export_state()["restrictions"]
+            if own != "on" or data.get("restrictions") != "on":
+                return web.json_response(
+                    {"status": "not_applied",
+                     "detail": "This daemon keeps its own restrictions; change them in its dashboard"},
+                    status=409,
+                )
+            return web.json_response({"status": "ok"})
         logger.debug("Ignoring non-actionable mesh event '%s'", etype)
         return web.json_response({"status": "ok"})
 
