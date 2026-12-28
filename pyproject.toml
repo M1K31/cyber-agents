@@ -27,7 +27,8 @@ dependencies = [
     # Policy engine and hub runtime. Published 2026-11-11; before that they were
     # only importable from a sibling appEcosystem checkout, which is why a
     # clean install could not start.
-    "appecosystem-policy>=0.3.0",
+    # 0.4.2: a damaged second-factor file is refused, not read as empty.
+    "appecosystem-policy>=0.4.2",
     # 0.2.0: CommandReceiver and the aiohttp adapter behind POST /ecosystem/commands.
     "appecosystem-hub>=0.2.0",
 ]
