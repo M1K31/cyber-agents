@@ -133,7 +133,7 @@ COMPONENTS = {
     },
     "dashboard": {
         "source": "dashboard",
-        "files": ["index.html", "style.css", "app.js", "confirm.js"],
+        "files": ["index.html", "style.css", "app.js", "confirm.js", "theme.js"],
     },
     "scripts": {
         "source": "scripts",

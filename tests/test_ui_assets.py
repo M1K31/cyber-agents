@@ -96,22 +96,27 @@ def test_dashboard_action_buttons_meet_text_contrast():
     import re
 
     css = (REPO / "dashboard" / "style.css").read_text()
-    variables = dict(re.findall(r"(--[\w-]+):\s*(#[0-9a-fA-F]{3,6})\s*;", css))
-
-    def resolve(value: str) -> str:
-        m = re.fullmatch(r"var\((--[\w-]+)\)", value.strip())
-        return variables[m.group(1)] if m else value.strip()
+    blocks = {
+        name or "dark": dict(re.findall(r"(--[\w-]+):\s*(#[0-9a-fA-F]{3,6})\s*;", body))
+        for name, body in re.findall(r':root:root(?:\[data-theme="(\w+)"\])?\s*\{([^}]*)\}', css)
+    }
+    assert set(blocks) == {"dark", "light", "contrast"}
 
     checked = 0
-    for name, body in re.findall(r"\.(btn-[\w-]+)\s*\{([^}]*)\}", css):
-        bg = re.search(r"background:\s*([^;]+);", body)
-        fg = re.search(r"(?<![-\w])color:\s*([^;]+);", body)
-        if not (bg and fg):
-            continue
-        ratio = _contrast(resolve(bg.group(1)), resolve(fg.group(1)))
-        assert ratio >= 4.5, f".{name}: {ratio:.2f}:1"
-        checked += 1
-    assert checked >= 5  # block, resolve, unblock, approve, deny
+    for theme, own in blocks.items():
+        variables = {**blocks["dark"], **own}
+        for name, body in re.findall(r"\.(btn-[\w-]+)\s*\{([^}]*)\}", css):
+            bg = re.search(r"background:\s*var\((--[\w-]+)\)", body)
+            fg = re.search(r"(?<![-\w])color:\s*var\((--[\w-]+)\)", body)
+            if not (bg and fg):
+                continue
+            ratio = _contrast(variables[bg.group(1)], variables[fg.group(1)])
+            assert ratio >= 4.5, f"{theme} .{name}: {ratio:.2f}:1"
+            checked += 1
+        for surface in ("--bg-primary", "--bg-card", "--bg-card-alt"):
+            for text in ("--text-primary", "--text-secondary", "--text-muted", "--accent", "--critical", "--high", "--medium", "--low"):
+                assert _contrast(variables[surface], variables[text]) >= 4.5, f"{theme} {text} on {surface}"
+    assert checked >= 15  # block, resolve, unblock, approve, deny in each theme
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="needs Node.js")
