@@ -28,7 +28,7 @@
 const fs = require('fs');
 const path = require('path');
 const { toRange, inRanges, isLoopback } = require('./lib/ip-ranges');
-const { findToolCalls } = require('./lib/command-parser');
+const { findToolCalls, hostOf } = require('./lib/command-parser');
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -157,20 +157,50 @@ function checkTestingHours(testingHours) {
 // Main Scope Validation
 // ---------------------------------------------------------------------------
 
+/**
+ * Whether a URL starts with an authorized prefix such as "https://app.example.com/reports/*".
+ * Null when no prefix names its host: the lists of domains, hosts and ranges decide then.
+ */
+function urlAllowed(text, prefixes) {
+  const parse = (value) => { try { return new URL(value); } catch { return null; } };
+  const host = hostOf(text);
+  const rules = (prefixes || []).map((prefix) => parse(String(prefix).replace(/\*$/, ''))).filter((rule) => (
+    rule && domainMatchesAny(host, [rule.hostname.replace(/^\[|\]$/g, '')])
+  ));
+  if (rules.length === 0) return null;
+  const url = parse(text);
+  return Boolean(url) && rules.some((rule) => {
+    if (rule.protocol !== url.protocol || rule.port !== url.port) return false;
+    if (rule.pathname === '/') return true;
+    // The tool or the server may read these as another path than the one that is compared here.
+    if (/[{}[\]\\]|%2f|%5c|%25/i.test(text.slice(text.indexOf(host) + host.length))) return false;
+    const folder = rule.pathname.endsWith('/') ? rule.pathname : `${rule.pathname}/`;
+    return url.pathname === rule.pathname || url.pathname.startsWith(folder);
+  });
+}
+
 /** Why this target is out of scope, or null when it is allowed. */
-function violation(target, scope) {
+function violation(text, scope) {
+  const target = hostOf(text);
   if (isLoopback(target)) return null;
   const allowed = scope.authorized_targets;
   const excluded = scope.excluded_targets || {};
   const range = toRange(target);
 
+  const url = target === text ? null : urlAllowed(text, allowed.urls);
+  const outside = `${text} does not start with an authorized URL`;
+
   if (range) {
+    const broken = (excluded.ip_ranges || []).find((entry) => !toRange(entry));
+    if (broken !== undefined) return `excluded_targets.ip_ranges has an entry that cannot be read: ${broken}`;
     if (inRanges(range, excluded.ip_ranges, 'overlaps')) return `${target} includes an address that is EXPLICITLY EXCLUDED`;
+    if (url !== null) return url ? null : outside;
     return inRanges(range, allowed.ip_ranges, 'inside') ? null : `${target} is not inside an authorized IP range`;
   }
 
   const isHost = (names) => (names || []).some((name) => name.toLowerCase() === target.toLowerCase());
   if (domainMatchesAny(target, excluded.domains || []) || isHost(excluded.hosts)) return `${target} is EXPLICITLY EXCLUDED`;
+  if (url !== null) return url ? null : outside;
   if (domainMatchesAny(target, allowed.domains || []) || isHost(allowed.hosts)) return null;
   return `${target} is not an authorized domain or host`;
 }
@@ -193,7 +223,7 @@ function check(command) {
   let ask = null;
 
   for (const call of calls) {
-    const remote = call.targets.filter((target) => !isLoopback(target));
+    const remote = call.targets.filter((target) => !isLoopback(hostOf(target)));
     if (call.everyday && !active) {
       problems.push(...remote.map((t) => violation(t, scope)).filter((v) => v && v.includes('EXCLUDED')));
       continue;
@@ -204,7 +234,11 @@ function check(command) {
       continue;
     }
     problems.push(...remote.map((t) => violation(t, scope)).filter(Boolean));
-    if (call.everyday) continue;
+    if (call.everyday) {
+      // Downloads are normal work, so the operator decides instead of a refusal.
+      if (call.unreadable) ask = `${call.tool}: ${call.unreadable}. Use it only on authorized targets.`;
+      continue;
+    }
     if (call.unreadable) problems.push(`${call.tool}: ${call.unreadable}`);
     else if (call.targets.length === 0) {
       if (call.interactive) ask = `${call.tool} takes its targets later. Use it only on authorized targets.`;
@@ -221,6 +255,7 @@ function check(command) {
         ...[...new Set(problems)].map((p) => `- ${p}`),
         `Authorized ranges: ${(scope.authorized_targets.ip_ranges || []).join(', ') || 'none'}`,
         `Authorized domains: ${(scope.authorized_targets.domains || []).join(', ') || 'none'}`,
+        `Authorized URLs: ${(scope.authorized_targets.urls || []).join(', ') || 'none'}`,
         `Only the operator may change ${SCOPE_FILE}. See rules/safe-harbor.md.`,
       ].join('\n'),
     };

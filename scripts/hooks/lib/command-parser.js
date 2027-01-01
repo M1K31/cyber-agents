@@ -36,26 +36,85 @@ const MENTIONS = new Set([
 /** Programs that run a word as a command of its own. */
 const RUNS_TEXT = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'sudo', 'env', 'eval', 'ssh', 'watch', 'xargs', 'timeout', 'nohup', 'tmux', 'screen', 'docker', 'su']);
 
-/** Flags whose next word is a file or a setting, not a target. */
-const VALUE_FLAGS = new Set([
-  '-oN', '-oX', '-oG', '-oA', '-oS', '-o', '-w', '-P', '-L', '-U', '-H', '-p', '-A', '-d', '-X', '-b', '-c', '-e', '-T',
-  '--script', '--script-args', '--wordlist', '--output', '--header', '--data', '--data-raw', '--data-binary', '--request',
-  '--user-agent', '--cookie', '--ports', '--top-ports', '--max-rate', '--min-rate', '--rate', '--data-length',
-  '--exclude', '--version-intensity', '--max-retries', '--host-timeout', '--dns-servers', '--source-port', '-g', '-D', '-S', '-C',
-]);
+const list = (text) => text.trim().split(/\s+/);
+const IMPACKET = list('-hashes -port -codec -aesKey -share -file -path -outputfile -system -sam -security -ntds -just-dc-user');
+const NETEXEC = list('-u -p -H -d -x -X -M -o -t --port --threads --timeout --exec-method --server-port -id');
+const NETCAT = list('-p -w -s -i -I -O -T -e -c -X -q -g -G -o --source-port --wait --idle-timeout --exec --sh-exec');
+
+/**
+ * Flags that take the next word as a file or a setting, for each tool. That word is skipped, so a
+ * flag belongs here only if the tool always takes a value for it. When in doubt, leave it out: the
+ * word is then checked as a target. Flags that make the tool contact the address stay out as well.
+ */
+const VALUE_FLAGS = {
+  nmap: list(`-p -e -g -D -S -T -oN -oX -oG -oA -oS --script --script-args --script-args-file --exclude --excludefile
+    --exclude-ports --top-ports --port-ratio --max-rate --min-rate --max-retries --host-timeout --scan-delay --max-scan-delay
+    --min-hostgroup --max-hostgroup --min-parallelism --max-parallelism --min-rtt-timeout --max-rtt-timeout --initial-rtt-timeout
+    --dns-servers --source-port --data --data-string --data-length --ttl --mtu --spoof-mac --ip-options --stylesheet --datadir
+    --version-intensity --stats-every`),
+  masscan: list(`-p --ports --rate --max-rate --exclude --excludefile -oX -oG -oJ -oL -oB --output-filename --output-format -e
+    --adapter --adapter-ip --adapter-port --adapter-mac --source-ip --source-port --router-mac --shard --seed --wait --retries --ttl
+    --http-user-agent`),
+  rustscan: list('-p --ports -r --range -b --batch-size -t --timeout -u --ulimit --scripts --scan-order --tries -e --exclude-ports -x --exclude-addresses'),
+  zmap: list(`-p --target-port -o --output-file -r --rate -B --bandwidth -n --max-targets -N --max-results -t --max-runtime -c
+    --cooldown-time -e --seed -b --blacklist-file --blocklist-file -i --interface -G --gateway-mac -S --source-ip -s --source-port
+    -M --probe-module -O --output-module -f --output-fields -T --sender-threads -P --probes`),
+  naabu: list(`-p -port -tp -top-ports -ep -exclude-ports -pf -ports-file -rate -c -o -output -eh -exclude-hosts -ef -exclude-file
+    -i -interface -r -resolvers -timeout -retries -s -scan-type -source-ip -nmap-cli`),
+  nuclei: list(`-t -templates -w -workflows -tags -etags -itags -id -eid -et -it -s -severity -es -pt -ept -a -author -tc -o -output
+    -H -header -V -var -rl -rate-limit -c -concurrency -bs -bulk-size -timeout -retries -r -resolvers -eh -exclude-hosts -srd
+    -store-resp-dir -me -je -jle -se`),
+  nikto: list(`-p -port -o -output -F -Format -T -Tuning -C -Cgidirs -D -Display -e -evasion -id -timeout -useragent -vhost -root
+    -maxtime -Pause -Plugins -until -mutate`),
+  gobuster: list(`-w --wordlist -o --output -t --threads -x --extensions -s --status-codes -b --status-codes-blacklist -H --headers
+    -a --useragent -c --cookies -U --username -P --password -m --method --timeout --delay --exclude-length`),
+  ffuf: list(`-w -o -of -od -H -X -b -d -mc -ml -mr -ms -mw -mt -fc -fl -fr -fs -fw -ft -t -p -rate -timeout -e -recursion-depth
+    -maxtime -maxtime-job -mode -enc -input-num -input-shell`),
+  feroxbuster: list(`-w --wordlist -o --output -t --threads -x --extensions -H --headers -s --status-codes -C --filter-status -d
+    --depth -m --methods -a --user-agent -b --cookies -Q --query -S --filter-size -W --filter-words -N --filter-lines -X
+    --filter-regex -L --scan-limit --rate-limit --time-limit -T --timeout --data`),
+  hydra: list('-l -L -p -P -C -o -b -t -T -w -W -c -s -x -m'),
+  medusa: list('-u -U -p -P -C -O -e -M -m -n -t -T -g -r -R -c -Z'),
+  patator: list('-x -t -l -L --rate-limit --timeout --max-retries'),
+  sqlmap: list(`-p -D -T -C -U -X -A -H --data --cookie --user-agent --referer --header --headers --method --dbms --os --level
+    --risk --technique --threads --tamper --output-dir --delay --timeout --retries --prefix --suffix --string --not-string --regexp
+    --sql-query --os-cmd --file-read --file-write --file-dest --param-del --time-sec --union-cols`),
+  wpscan: list(`-o --output -f --format -U --usernames -P --passwords -t --max-threads --api-token --plugins-detection
+    --password-attack --user-agent --ua --http-auth --cookie-string --throttle --request-timeout --connect-timeout`),
+  crackmapexec: NETEXEC, netexec: NETEXEC, nxc: NETEXEC,
+  'impacket-psexec': IMPACKET, 'impacket-wmiexec': IMPACKET, 'impacket-smbexec': IMPACKET, 'impacket-secretsdump': IMPACKET,
+  enum4linux: list('-u -p -R -k -w -s -K'),
+  'enum4linux-ng': list('-u -p -w -k -s -K -oJ -oY -oA -t'),
+  nc: NETCAT, ncat: NETCAT, netcat: NETCAT,
+  curl: list(`-A -b -c -C -d -D -e -E -F -H -m -o -Q -r -t -T -u -U -w -X -y -Y -z --user-agent --cookie --cookie-jar --continue-at
+    --data --data-raw --data-binary --data-urlencode --json --dump-header --referer --cert --key --cacert --capath --form --header
+    --max-time --connect-timeout --output --output-dir --range --upload-file --user --proxy-user --write-out --request --retry
+    --retry-delay --retry-max-time --limit-rate --max-redirs --max-filesize --ciphers --stderr --trace --trace-ascii`),
+  wget: list(`-O -o -a -P -U -t -T -w -Q -e -A -R -D -I -X -l --output-document --output-file --append-output --directory-prefix
+    --user-agent --tries --timeout --wait --quota --execute --accept --reject --domains --level --header --user --password
+    --post-data --post-file --body-data --body-file --method --limit-rate --referer --load-cookies --save-cookies
+    --ca-certificate --certificate --private-key`),
+};
 
 /** Flags whose next word is a file with targets, for each tool that has one. */
 const LIST_FLAGS = {
-  nmap: ['-iL'], masscan: ['-iL', '--includefile'], nuclei: ['-l', '-list'], naabu: ['-l', '-list'],
+  nmap: ['-iL'], masscan: ['-iL', '--includefile', '-c', '--conf'], nuclei: ['-l', '-list'], naabu: ['-l', '-list'],
   hydra: ['-M'], medusa: ['-H'], sqlmap: ['-m'], wget: ['-i', '--input-file'], curl: ['-K', '--config'],
-  zmap: ['-I', '--list-of-ips-file'],
+  zmap: ['-I', '--list-of-ips-file', '-w', '--whitelist-file', '--allowlist-file'],
 };
-/** Ways to name targets that cannot be known in advance. */
-const RANDOM_FLAGS = { nmap: ['-iR'] };
+/** Flags that lead to targets which are not in the command. */
+const HIDDEN_TARGET_FLAGS = {
+  nmap: { '-iR': 'picks random targets' },
+  sqlmap: { '-g': 'takes its targets from a search engine' },
+  curl: { '--resolve': 'sends the request to another address', '--connect-to': 'sends the request to another address' },
+};
+/** Tools that take a bare number, such as 134744072, as an address. */
+const ADDRESS_SCANNERS = new Set(['nmap', 'masscan', 'zmap', 'naabu', 'rustscan']);
 
 const INFO_FLAGS = new Set(['-h', '--help', '-V', '--version', '-version', '--update-templates', '-update-templates', '-ut', '--script-updatedb', '--script-help']);
 
 const HOSTNAME = /^(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z][a-z0-9-]*[a-z0-9]$/i;
+const URL_HOST = /^[a-z][a-z0-9+.-]*:\/\/(?:[^/?#@]*@)?(\[[^\]]+\]|[^/?#:]+)/i;
 const LABEL = /^[a-z][a-z0-9_-]*$/i;
 const FILE_LIKE = /\.(exe|dll|ps1|sh|py|rb|js|json|xml|txt|csv|md|log|conf|cfg|yar|yml|yaml|ini|bat|vbs|jar|zip|gz|tar|bin|raw|pcap|cap|html|nse|lst|dic|key|pem|nmap|gnmap)$/i;
 
@@ -112,20 +171,25 @@ function expand(word, variables) {
   return word.replace(/\$(?:\{(\w+)\}|(\w+))/g, (all, a, b) => (variables[a || b] !== undefined ? variables[a || b] : all));
 }
 
-/** A word as a target: a URL's host, an address, a range or a name. Null when it is none of them. */
+/** The host of a target that is a URL, or the target itself. */
+function hostOf(target) {
+  const url = target.match(URL_HOST);
+  return url ? url[1].replace(/^\[|\]$/g, '') : target;
+}
+
+/** A word as a target: a URL, an address, a range or a name. Null when it is none of them. */
 function asTarget(word, { positional }) {
-  let host = word;
-  const url = word.match(/^[a-z][a-z0-9+.-]*:\/\/(?:[^/?#@]*@)?(\[[^\]]+\]|[^/?#:]+)/i);
-  if (url) host = url[1].replace(/^\[|\]$/g, '');
-  else {
-    host = host.replace(/^.*@(?=[^@]+$)/, ''); // user:password@host
-    if (toRange(host)) return host;
-    host = host.replace(/^\[([^\]]+)\](?::\d+)?$/, '$1').replace(/^([^:]+):\d+$/, '$1');
-    const beforeSlash = host.split('/')[0];
-    if (!toRange(host) && HOSTNAME.test(beforeSlash) && !FILE_LIKE.test(host)) host = beforeSlash;
+  if (URL_HOST.test(word)) return word;
+  let host = word.replace(/^.*@(?=[^@]+$)/, ''); // user:password@host
+  if (toRange(host)) return host;
+  const slash = host.indexOf('/');
+  // "example.com/login" is a URL without its scheme. "example.com/24" is a range, and is refused below.
+  if (slash > 0 && !/^\/\d{1,3}$/.test(host.slice(slash))) {
+    const name = host.slice(0, slash).replace(/:\d+$/, '');
+    if (toRange(name) || (HOSTNAME.test(name) && !FILE_LIKE.test(host))) return `http://${host}`;
   }
+  host = host.replace(/^\[([^\]]+)\](?::\d+)?$/, '$1').replace(/^([^:]+):\d+$/, '$1');
   if (toRange(host) || host.toLowerCase() === 'localhost') return host;
-  if (url) return host;
   if (!HOSTNAME.test(host)) return null;
   // "scan.txt" is a file, but "scanme.sh" as the target of a scanner is a host.
   if (FILE_LIKE.test(host) && (!positional || fs.existsSync(host))) return null;
@@ -139,13 +203,16 @@ function readList(file) {
 
 function inspect(tool, args) {
   const call = { tool, everyday: EVERYDAY.includes(tool), interactive: INTERACTIVE.includes(tool), informational: false, targets: [], unreadable: null };
+  const valueFlags = new Set(VALUE_FLAGS[tool]);
+  const listFlags = LIST_FLAGS[tool] || [];
+  const hidden = HIDDEN_TARGET_FLAGS[tool] || {};
   const labels = [];
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     const [flag, inline] = arg.startsWith('-') && arg.includes('=') ? [arg.slice(0, arg.indexOf('=')), arg.slice(arg.indexOf('=') + 1)] : [arg, undefined];
-    if ((RANDOM_FLAGS[tool] || []).includes(flag)) {
-      call.unreadable = `${flag} picks random targets`;
-    } else if ((LIST_FLAGS[tool] || []).some((name) => flag === name || (name.length === 3 && tool === 'nmap' && arg.startsWith(name)))) {
+    if (hidden[flag]) {
+      call.unreadable = `${flag} ${hidden[flag]}`;
+    } else if (listFlags.some((name) => flag === name || (name.length === 3 && tool === 'nmap' && arg.startsWith(name)))) {
       const file = inline !== undefined ? inline : (arg.length > flag.length || (tool === 'nmap' && arg.length > 3) ? arg.slice(3) : args[i += 1]);
       try {
         const listed = readList(file || '');
@@ -156,20 +223,18 @@ function inspect(tool, args) {
       }
     } else if (/^\d?[<>]/.test(arg)) {
       if (/^\d?[<>]+$/.test(arg)) i += 1; // a redirection and its file
-    } else {
+    } else if (valueFlags.has(flag)) {
+      if (inline === undefined) i += 1;
+    } else if (!arg.startsWith('-') || inline !== undefined) {
       const value = inline !== undefined ? inline : arg;
-      if (arg.startsWith('-') && inline === undefined) {
-        if (VALUE_FLAGS.has(arg)) {
-          // A value is normally no target, but "-x http://host" style words still count.
-          const following = args[i + 1];
-          if (following !== undefined && !following.startsWith('-') && !/:\/\//.test(following)) i += 1;
-        }
-        continue;
-      }
       if (/\$|`/.test(value)) { call.unreadable = `${value} is only known when the command runs`; continue; }
-      const target = asTarget(value, { positional: inline === undefined && !(args[i - 1] || '').startsWith('-') });
-      if (target) call.targets.push(target);
-      else if (!arg.startsWith('-') && LABEL.test(value)) labels.push(value);
+      const positional = inline === undefined && !(args[i - 1] || '').startsWith('-');
+      const pieces = toRange(value) || URL_HOST.test(value) ? [value] : value.split(',');
+      const targets = pieces.map((piece) => asTarget(piece, { positional })).filter(Boolean);
+      if (targets.length) call.targets.push(...targets);
+      else if (ADDRESS_SCANNERS.has(tool) && (/^[^/]+\.[^/]+\/\d{1,3}$/.test(value) || (positional && /^(0x[\da-f.x]+|[\d.]+)$/i.test(value)))) {
+        call.unreadable = `${value} is not an address that can be checked`;
+      } else if (!arg.startsWith('-') && LABEL.test(value)) labels.push(value);
     }
   }
   call.informational = LOCAL_ONLY.includes(tool)
@@ -211,4 +276,4 @@ function findToolCalls(text, depth = 0) {
   return calls;
 }
 
-module.exports = { findToolCalls, splitCommands };
+module.exports = { findToolCalls, hostOf, splitCommands };

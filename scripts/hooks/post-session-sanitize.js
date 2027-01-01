@@ -21,7 +21,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { vaultDir, readInput, textOf } = require('./lib/project-dir');
+const { vaultDir, writePrivate, readInput, textOf } = require('./lib/project-dir');
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -240,11 +240,6 @@ function sanitize(text) {
  * @param {object} metadata - Session metadata
  */
 function writeSanitizationLog(redactions, metadata) {
-  const dir = path.dirname(SANITIZE_LOG);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-
   // Load existing log or start fresh
   let log = [];
   try {
@@ -268,7 +263,7 @@ function writeSanitizationLog(redactions, metadata) {
     log = log.slice(-100);
   }
 
-  fs.writeFileSync(SANITIZE_LOG, JSON.stringify(log, null, 2), 'utf-8');
+  writePrivate(SANITIZE_LOG, JSON.stringify(log, null, 2));
 }
 
 // ---------------------------------------------------------------------------

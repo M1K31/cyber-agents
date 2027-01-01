@@ -11,6 +11,13 @@ function vaultDir() {
   return path.resolve(__dirname, '..', '..', '..', 'vault');
 }
 
+/** Write or extend a file that only its owner can read, also when it existed with wider access. */
+function writePrivate(file, text, { append = false } = {}) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  if (fs.existsSync(file)) fs.chmodSync(file, 0o600);
+  fs.writeFileSync(file, text, { encoding: 'utf-8', mode: 0o600, flag: append ? 'a' : 'w' });
+}
+
 /** All of stdin as JSON, or null when it is not JSON. */
 async function readInput() {
   const chunks = [];
@@ -29,4 +36,4 @@ function textOf(value) {
   return '';
 }
 
-module.exports = { vaultDir, readInput, textOf };
+module.exports = { vaultDir, writePrivate, readInput, textOf };

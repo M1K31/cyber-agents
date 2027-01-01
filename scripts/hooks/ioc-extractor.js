@@ -20,7 +20,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { vaultDir, readInput, textOf } = require('./lib/project-dir');
+const { vaultDir, writePrivate, readInput, textOf } = require('./lib/project-dir');
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -159,13 +159,7 @@ const IOC_PATTERNS = [
  * Creates parent directories if needed.
  */
 function ensureCSVFile() {
-  const dir = path.dirname(IOC_FILE);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  if (!fs.existsSync(IOC_FILE)) {
-    fs.writeFileSync(IOC_FILE, CSV_HEADER, 'utf-8');
-  }
+  if (!fs.existsSync(IOC_FILE)) writePrivate(IOC_FILE, CSV_HEADER);
 }
 
 /**
@@ -220,7 +214,7 @@ function appendIOCs(iocs) {
       ioc.confidence,
     ].join(',')
   );
-  fs.appendFileSync(IOC_FILE, lines.join('\n') + '\n', 'utf-8');
+  writePrivate(IOC_FILE, `${lines.join('\n')}\n`, { append: true });
 }
 
 // ---------------------------------------------------------------------------

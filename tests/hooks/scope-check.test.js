@@ -14,6 +14,7 @@ const SCOPE = {
     ip_ranges: ['10.0.0.0/24', '192.168.1.0/24', '2001:db8:1::/48'],
     domains: ['*.target.example.com'],
     hosts: ['SRV-WEB01'],
+    urls: ['https://app.target.example.com/reports/*'],
   },
   excluded_targets: { ip_ranges: ['10.0.0.1/32'], domains: ['mail.target.example.com'], hosts: ['SRV-GW'] },
 };
@@ -66,6 +67,18 @@ for (const command of [
   'python3 -c "import nmap; print(nmap.__version__)"',
   'docker pull instrumentisto/nmap',
   'ls -la',
+  'nmap -A 10.0.0.5',
+  'nmap -d -A -v 10.0.0.5',
+  'nmap --exclude 10.0.0.1 10.0.0.128/25',
+  'nmap --exclude=10.0.0.1 10.0.0.128/25',
+  'nmap --dns-servers=8.8.8.8 10.0.0.5',
+  'nmap 10.0.0.5,9',
+  'naabu -host 10.0.0.5,10.0.0.6',
+  'nmap app.target.example.com',
+  'curl https://app.target.example.com/reports/2027?a=b',
+  'curl -L -o out.txt -H "Authorization: Bearer $TOKEN" https://web.target.example.com/',
+  'sqlmap -u https://app.target.example.com/reports/?id=1 --batch --dbms mysql',
+  'ffuf -w words.txt -u https://app.target.example.com/reports/FUZZ',
 ]) test(`allows: ${command}`, () => assert.strictEqual(run(command, ACTIVE), 'silent'));
 
 for (const command of [
@@ -104,10 +117,43 @@ for (const command of [
   'sqlmap --url=http://victim.example.net/?id=1',
   'nmap 10.0.0.5 8.8.8.8',
   'curl https://example.net/',
+  'nmap -A 8.8.8.8 10.0.0.5',
+  'nmap -d 8.8.8.8 10.0.0.5',
+  'nmap -oN -p 8.8.8.8 10.0.0.5',
+  'curl -L example.net https://web.target.example.com/',
+  'wget -c https://example.net/ https://web.target.example.com/',
+  'medusa -h 10.0.0.5 -L 8.8.8.8',
+  'masscan 10.0.0.5,8.8.8.8 -p80',
+  'masscan 10.0.0.5 -c bad.txt',
+  'nmap 10.0.0.5 134744072',
+  'nmap web.target.example.com/24',
+  'naabu -host 10.0.0.5,8.8.8.8',
+  'sqlmap -g "inurl:id="',
+  'curl https://app.target.example.com/admin',
+  'curl https://app.target.example.com/reports/../admin',
+  'curl https://app.target.example.com/reports/%2e%2e/admin',
+  'curl "https://app.target.example.com/reports/{../admin,x}"',
+  'curl https://app.target.example.com/reportsx',
+  'curl http://app.target.example.com/reports/',
+  'curl https://app.target.example.com:8443/reports/',
+  'curl app.target.example.com/admin',
+  'curl https://user@app.target.example.com/admin',
 ]) test(`refuses: ${command}`, () => assert.strictEqual(run(command, ACTIVE), 'deny'));
 
 test('asks before a tool that takes its targets later', () => {
   assert.strictEqual(run('msfconsole', ACTIVE), 'ask');
+});
+
+for (const command of [
+  'curl $URL',
+  'curl "$(cat url.txt)"',
+  'wget -i missing.txt',
+  'curl --resolve web.target.example.com:443:8.8.8.8 https://web.target.example.com/',
+]) test(`asks: ${command}`, () => assert.strictEqual(run(command, ACTIVE), 'ask'));
+
+test('an exclusion that cannot be read stops scans of addresses', () => {
+  const dir = project({ ...SCOPE, excluded_targets: { ip_ranges: ['10.0.0.1/33'] } });
+  assert.strictEqual(run('nmap 10.0.0.5', dir), 'deny');
 });
 
 test('an expired engagement stops scans, but not everyday downloads', () => {

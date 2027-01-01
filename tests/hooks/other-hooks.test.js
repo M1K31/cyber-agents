@@ -17,7 +17,8 @@ const project = () => {
 
 function run(script, input, env = {}) {
   return new Promise((resolve) => {
-    const child = spawn('node', [path.join(HOOKS, script)], { env: { ...process.env, ...env } });
+    const { CYBER_AGENTS_ROOT, ...inherited } = process.env; // would point at the developer's own vault
+    const child = spawn('node', [path.join(HOOKS, script)], { env: { ...inherited, ...env } });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => { stdout += d; });
@@ -29,11 +30,13 @@ function run(script, input, env = {}) {
 
 test('addresses in tool output reach the project IOC list', async () => {
   const dir = project();
+  fs.writeFileSync(path.join(dir, 'vault/iocs.csv'), 'timestamp,type,value\n', { mode: 0o644 });
   const result = await run('ioc-extractor.js', {
     tool_name: 'Bash', tool_input: { command: 'cat log' }, tool_response: { stdout: 'login from 45.33.32.156 failed', stderr: '' },
   }, { CLAUDE_PROJECT_DIR: dir });
   assert.equal(result.code, 0);
   assert.match(fs.readFileSync(path.join(dir, 'vault/iocs.csv'), 'utf8'), /45\.33\.32\.156/);
+  assert.equal(fs.statSync(path.join(dir, 'vault/iocs.csv')).mode & 0o777, 0o600);
 });
 
 test('a credential in the answer is reported without repeating it', async () => {
@@ -43,6 +46,7 @@ test('a credential in the answer is reported without repeating it', async () => 
   const log = fs.readFileSync(path.join(dir, 'vault/sanitization-log.json'), 'utf8');
   assert.match(JSON.parse(result.stdout).systemMessage, /Possible credentials/);
   assert.ok(!result.stdout.includes(key) && !log.includes(key));
+  assert.equal(fs.statSync(path.join(dir, 'vault/sanitization-log.json')).mode & 0o777, 0o600);
 });
 
 test('an ordinary answer is silent', async () => {
@@ -64,6 +68,21 @@ test('an open high threat is mentioned once per session', async () => {
   assert.match(text, /45\.33\.32\.156/);
   assert.doesNotMatch(text, /1\.1\.1\.1/);
   assert.equal(second.stdout, '');
+});
+
+test('threats that did not fit are shown the next time', async () => {
+  let asked;
+  const threats = [9, 8, 7, 6, 5, 4].map((id) => ({ id, status: 'open', severity: 'HIGH', threat_type: 'scan', source_ip: `192.0.2.${id}` }));
+  const server = http.createServer((req, res) => { asked = req.url; res.end(JSON.stringify(threats)); }).listen(0, '127.0.0.1');
+  await new Promise((r) => server.on('listening', r));
+  const env = { AEGISSIEM_PORT: String(server.address().port), TMPDIR: project() };
+  const shown = [];
+  for (let i = 0; i < 3; i += 1) shown.push((await run('threat-data-watcher.js', { session_id: 'c' }, env)).stdout);
+  server.close();
+  assert.match(asked, /status=open&severity=HIGH,CRITICAL/);
+  assert.match(shown[0], /and 1 more/);
+  assert.match(shown[1], /192\.0\.2\.4/);
+  assert.equal(shown[2], '');
 });
 
 test('no daemon means no message and no failure', async () => {
