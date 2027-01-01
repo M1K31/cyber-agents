@@ -2,12 +2,14 @@
 """AegisSIEM MCP Server — Exposes threat data and response actions to Claude Code."""
 
 import json
+import os
 import sys
 import sqlite3
 from datetime import datetime
 from pathlib import Path
 
-DB_PATH = Path.home() / ".aegissiem-daemon" / "aegissiem.db"
+STATE_DIR = Path(os.environ.get("CYBER_HARNESS_STATE_DIR") or Path.home() / ".aegissiem-daemon").expanduser()
+DB_PATH = STATE_DIR / "aegissiem.db"
 VAULT_PATH = Path(__file__).parent.parent / "vault" / "threat-data"
 
 def get_db():

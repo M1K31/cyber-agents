@@ -21,8 +21,9 @@ from .models import (
     ThreatStatus,
     utc_now,
 )
+from .paths import state_dir
 
-DEFAULT_DB_PATH = Path.home() / ".aegissiem-daemon" / "aegissiem.db"
+DEFAULT_DB_PATH = state_dir() / "aegissiem.db"
 LOG_RING_SIZE = 10_000
 
 
@@ -32,6 +33,11 @@ class Database:
     def __init__(self, db_path: Path | str = DEFAULT_DB_PATH):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        # It holds passwords typed into honeypots: for this user only. SQLite gives
+        # the files it creates beside the database the same permissions.
+        self.db_path.touch(mode=0o600)
+        for path in (self.db_path, *self.db_path.parent.glob(f"{self.db_path.name}-*")):
+            path.chmod(0o600)
         self.conn = sqlite3.connect(str(self.db_path))
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
@@ -45,6 +51,10 @@ class Database:
         compared it with UTC, so an address could be blocked hours too early. Alerts
         that are still open get the full delay from now.
         """
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(approvals)")}
+        if "threat_id" not in columns:
+            with self.conn:
+                self.conn.execute("ALTER TABLE approvals ADD COLUMN threat_id INTEGER")
         if self._schema_version() >= 1:
             return
         with self.conn:
@@ -558,8 +568,8 @@ class Database:
 
     def insert_approval(self, approval: Approval) -> int:
         cur = self.conn.execute(
-            """INSERT INTO approvals (profile_id, action, status, summary, created_at, resolved_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO approvals (profile_id, action, status, summary, created_at, resolved_at, threat_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (
                 approval.profile_id,
                 approval.action,
@@ -567,6 +577,7 @@ class Database:
                 approval.summary,
                 approval.created_at.isoformat(),
                 approval.resolved_at.isoformat() if approval.resolved_at else None,
+                approval.threat_id,
             ),
         )
         self.conn.commit()
@@ -598,6 +609,7 @@ class Database:
             summary=row["summary"],
             created_at=datetime.fromisoformat(row["created_at"]),
             resolved_at=datetime.fromisoformat(row["resolved_at"]) if row["resolved_at"] else None,
+            threat_id=row["threat_id"],
         )
 
     # ── WP5 Triage Runs & Forensic Profiles ─────────────────────────

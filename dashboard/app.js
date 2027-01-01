@@ -86,6 +86,7 @@ var ESCALATION_NAMES = {
 
 function escalationBadge(level) {
     var lvl = parseFloat(level);
+    if (lvl === 25) lvl = 2.5; // stored as 25, between Contain (2) and Maximum (3)
     var name = ESCALATION_NAMES[String(lvl)] || ('Level ' + lvl);
     var cls = 'level-0';
     if (lvl >= 3) cls = 'level-3';
@@ -189,6 +190,7 @@ function setConnected(connected) {
 // ── Renderers ──
 
 function renderStatus(data) {
+    document.getElementById('no-router').hidden = data.router_configured !== false;
     document.getElementById('stat-open-threats').textContent = data.open_threats != null ? data.open_threats : '--';
     document.getElementById('stat-blocked-ips').textContent = data.blocked_ips != null ? data.blocked_ips : '--';
     document.getElementById('stat-active-profiles').textContent = data.active_profiles != null ? data.active_profiles : '--';
@@ -268,7 +270,7 @@ function renderBlocked(blocked) {
     blocked.forEach(function(b) {
         var row = el('tr', null, [
             el('td', { textContent: String(b.ip || '') }),
-            el('td', { textContent: String(b.router || '') }),
+            el('td', { textContent: b.enforced === false ? 'Recorded, not blocked (no router)' : String(b.router || '') }),
             el('td', { textContent: timeAgo(b.blocked_at), title: String(b.blocked_at || '') }),
             el('td', { textContent: String(b.blocked_by || '') }),
             el('td', null, [el('button', { className: 'btn btn-unblock', textContent: 'Unblock', 'aria-label': 'Unblock ' + (b.ip ? String(b.ip) : ('block #' + b.id)), onClick: function() { actionUnblock(b.id, b.ip); } })])
@@ -335,7 +337,7 @@ function renderApprovals(approvals) {
         }
         if (summary.escalation_level !== undefined) {
             summaryItems.push(el('dt', { textContent: 'Level:' }));
-            summaryItems.push(el('dd', { textContent: String(summary.escalation_level) }));
+            summaryItems.push(el('dd', null, [escalationBadge(summary.escalation_level)]));
         }
         if (summary.total_attempts) {
             summaryItems.push(el('dt', { textContent: 'Attempts:' }));
@@ -438,7 +440,9 @@ async function actionBlock(id, sourceIp) {
     // A block that hits the approval gate returns 202 pending_approval
     // (not an error, so apiPost does not throw). Report it as pending —
     // the threat is NOT yet contained — rather than "blocked successfully".
-    if (result && result.status === 'pending_approval') {
+    if (result && result.status === 'recorded_only') {
+        showToast(result.detail, 'pending');
+    } else if (result && result.status === 'pending_approval') {
         showToast(
             result.detail || 'Block requires operator approval; see Pending Approvals.',
             'pending'
@@ -485,6 +489,7 @@ async function actionUnblock(id, ip) {
 
 async function actionApprove(id, label) {
     var who = label || ('approval #' + id);
+    var result = null;
     var ok = await uiConfirm({
         title: 'Approve this action?',
         body: 'Approve ' + who + '? The pending containment action will proceed.',
@@ -492,11 +497,16 @@ async function actionApprove(id, label) {
         busyLabel: 'Approving…',
         danger: false,
         onConfirm: async function () {
-            await postContainment('/api/approvals/' + id + '/approve');
+            result = await postContainment('/api/approvals/' + id + '/approve');
         }
     });
     if (!ok) return;
-    showToast('Approval granted');
+    if (result && result.detail) {
+        showToast(result.detail, result.result === 'recorded_only' ? 'pending' : 'error');
+    } else {
+        var done = { blocked: 'Approved and blocked', escalated: 'Approved, now at the highest level' };
+        showToast((result && done[result.result]) || 'Approval granted');
+    }
     refreshAll();
 }
 

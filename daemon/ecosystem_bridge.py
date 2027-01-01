@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .models import HOME_DEVICE_NOTE
+from .paths import state_dir
 from .router_logs import ROUTER_LOG_EVENT
 
 logger = logging.getLogger(__name__)
@@ -46,12 +47,6 @@ def _ensure_ecosystem_paths() -> None:
                 sys.path.insert(0, str(p))
 
 
-def _state_dir() -> Path:
-    d = Path(os.environ.get("CYBER_HARNESS_STATE_DIR") or (Path.home() / ".aegissiem-daemon"))
-    d.mkdir(parents=True, exist_ok=True)
-    return d
-
-
 def get_policy_engine() -> Any:
     """Return process-wide blue-team `PolicyEngine` persisted in `CYBER_HARNESS_STATE_DIR`."""
     global _policy_engine
@@ -61,7 +56,7 @@ def get_policy_engine() -> Any:
 
         _policy_engine = PolicyEngine(
             authority="standalone_local",
-            persistence_path=_state_dir() / "policy_state.json",
+            persistence_path=state_dir() / "policy_state.json",
         )
     return _policy_engine
 
@@ -87,7 +82,7 @@ def get_approval_queue(revert_callback: Callable[[dict[str, Any]], Any] | None =
         from ecosystem_policy import LocalApprovalQueue
 
         _approval_queue = LocalApprovalQueue(
-            db_path=_state_dir() / "unified_approvals.db",
+            db_path=state_dir() / "unified_approvals.db",
             step_up=get_step_up_auth(),
             revert_callback=revert_callback,
         )

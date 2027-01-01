@@ -14,6 +14,7 @@ import asyncssh
 logger = logging.getLogger(__name__)
 
 DEFAULT_SSH_CONNECT_TIMEOUT = 10.0
+COMMAND_TIMEOUT = 15.0
 DEFAULT_KNOWN_HOSTS_PATH = "~/.aegissiem/known_hosts"
 
 
@@ -91,7 +92,7 @@ async def _run_command(
                 connect_timeout=connect_timeout,
                 known_hosts_path=known_hosts_path,
             ) as conn:
-                result = await conn.run(command, check=False)
+                result = await asyncio.wait_for(conn.run(command, check=False), COMMAND_TIMEOUT)
                 output = (result.stdout or "") + (result.stderr or "")
                 if result.exit_status == 0:
                     return True, output.strip()
@@ -196,6 +197,27 @@ async def unblock_ip(
             ip, host, states["INPUT"], states["FORWARD"],
         )
     return confirmed
+
+
+async def rule_present(
+    ip: str,
+    host: str,
+    username: str = "admin",
+    key_file: Optional[str] = None,
+    port: int = 22,
+) -> Optional[bool]:
+    """Whether the router holds both DROP rules for an IP; None when it could not tell."""
+    q = shlex.quote(ip)
+    binary = "ip6tables" if ":" in ip else "iptables"
+    command = "; ".join(
+        f"{binary} -C {chain} -s {q} -j DROP 2>/dev/null; echo {chain}=$?" for chain in ("INPUT", "FORWARD")
+    )
+    reached, output = await _run_command(host, command, username, key_file, port)
+    codes = dict(line.strip().split("=", 1) for line in output.splitlines() if "=" in line)
+    found = [codes.get(chain) for chain in ("INPUT", "FORWARD")]
+    if not reached or any(code not in ("0", "1") for code in found):
+        return None
+    return found == ["0", "0"]
 
 
 async def reapply_blocks(

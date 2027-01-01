@@ -1,0 +1,263 @@
+"""A block is reported as done only when the router enforces it, and approvals are carried out."""
+import asyncio
+import os
+import stat
+import subprocess
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+from daemon import response, router_ssh
+from daemon.aegissiem_daemon import _is_known_host, create_api
+from daemon.db import Database
+from daemon.models import BlockedIP, EscalationLevel, Severity, ThreatEvent, ThreatStatus
+from daemon.response import ResponsePipeline
+
+IP = "198.51.100.42"
+
+
+@pytest.fixture
+def db(eco_env):
+    database = Database(str(eco_env / "aegissiem.db"))
+    yield database
+    database.close()
+
+
+def add_threat(db, ip=IP):
+    return db.insert_threat(
+        ThreatEvent(
+            timestamp=datetime.utcnow(),
+            threat_type="port_scan",
+            source_ip=ip,
+            severity=Severity.HIGH,
+            auto_block_at=datetime.utcnow() - timedelta(minutes=1),
+        )
+    )
+
+
+def decide(result, async_approval=False):
+    return lambda *a, **k: SimpleNamespace(
+        result=result, reason="", async_approval=async_approval, on_deny="revert", ttl_seconds=None
+    )
+
+
+@pytest.fixture
+def router(monkeypatch):
+    """A router that holds rules in a set, and can be restarted or switched off."""
+    state = SimpleNamespace(rules=set(), up=True)
+
+    async def block(ip, *a):
+        if state.up:
+            state.rules.add(ip)
+        return state.up
+
+    async def unblock(ip, *a):
+        if state.up:
+            state.rules.discard(ip)
+        return state.up
+
+    async def present(ip, *a):
+        return (ip in state.rules) if state.up else None
+
+    async def reapply(ips, *a):
+        return sum([await block(ip) for ip in ips])
+
+    monkeypatch.setattr(response, "block_ip", block)
+    monkeypatch.setattr(response, "unblock_ip", unblock)
+    monkeypatch.setattr(response, "rule_present", present)
+    monkeypatch.setattr(response, "reapply_blocks", reapply)
+    return state
+
+
+def test_without_a_router_nothing_is_called_blocked(db):
+    pipeline = ResponsePipeline(db=db)
+    threat_id = add_threat(db)
+
+    async def scenario():
+        async with TestClient(TestServer(create_api(db, pipeline))) as client:
+            assert await pipeline.block_threat(threat_id) == "recorded_only"
+            status = await (await client.get("/api/status")).json()
+            rows = await (await client.get("/api/blocked")).json()
+        return status, rows
+
+    status, rows = asyncio.run(scenario())
+    assert (status["blocked_ips"], status["recorded_only"], status["router_configured"]) == (0, 1, False)
+    assert [(r["ip"], r["enforced"]) for r in rows] == [(IP, False)]
+
+
+def test_an_approved_block_is_applied_and_not_asked_again(db, router, monkeypatch):
+    pipeline = ResponsePipeline(db=db, router_host="192.0.2.1")
+    monkeypatch.setattr(pipeline, "_decide", decide("require_approval"))
+    threat_id = add_threat(db)
+
+    assert asyncio.run(pipeline.block_threat(threat_id)) == "pending_approval"
+    assert asyncio.run(pipeline.block_threat(threat_id)) == "pending_approval"
+    (approval,) = db.get_pending_approvals()
+    assert approval.threat_id == threat_id
+    assert router.rules == set()
+
+    assert pipeline.approval_manager.approve(approval.id)
+    assert asyncio.run(pipeline.carry_out(approval.id)) == "blocked"
+    assert router.rules == {IP}
+    assert db.get_threat(threat_id).status == ThreatStatus.blocked
+    assert db.get_pending_approvals() == []
+
+
+def test_an_approval_does_not_claim_success_when_the_router_is_down(db, router, monkeypatch):
+    pipeline = ResponsePipeline(db=db, router_host="192.0.2.1")
+    monkeypatch.setattr(pipeline, "_decide", decide("require_approval"))
+    threat_id = add_threat(db)
+    asyncio.run(pipeline.block_threat(threat_id))
+    (approval,) = db.get_pending_approvals()
+    pipeline.approval_manager.approve(approval.id)
+    router.up = False
+    assert asyncio.run(pipeline.carry_out(approval.id)) == "failed"
+    assert db.get_threat(threat_id).status == ThreatStatus.open
+
+
+def test_a_request_that_was_not_approved_is_not_carried_out(db, router, monkeypatch):
+    pipeline = ResponsePipeline(db=db, router_host="192.0.2.1")
+    monkeypatch.setattr(pipeline, "_decide", decide("require_approval"))
+    asyncio.run(pipeline.block_threat(add_threat(db)))
+    (approval,) = db.get_pending_approvals()
+    assert asyncio.run(pipeline.carry_out(approval.id)) == "failed"
+    assert router.rules == set()
+
+
+def test_investigate_needs_approval_and_then_stays(db):
+    from daemon.detection import compute_escalation
+    from daemon.models import AttackerProfile
+
+    assert compute_escalation(500, EscalationLevel.CONTAIN) is EscalationLevel.PROFILED
+    pipeline = ResponsePipeline(db=db)
+    profile_id = db.upsert_profile(
+        AttackerProfile(ip=IP, total_attempts=60, escalation_level=EscalationLevel.PROFILED)
+    )
+    approval_id = pipeline.approval_manager.create_checkpoint(profile_id, "escalate_to_investigate", "?")
+    pipeline.approval_manager.approve(approval_id)
+    assert asyncio.run(pipeline.carry_out(approval_id)) == "escalated"
+    level = db.get_profile_by_ip(IP).escalation_level
+    assert level is EscalationLevel.INVESTIGATE
+    assert compute_escalation(500, level) is EscalationLevel.INVESTIGATE
+
+
+def test_rules_lost_in_a_router_restart_come_back(db, router):
+    pipeline = ResponsePipeline(db=db, router_host="192.0.2.1")
+    for ip in (IP, "203.0.113.9"):
+        db.insert_blocked_ip(BlockedIP(ip=ip, router_name="192.0.2.1"))
+    db.insert_blocked_ip(BlockedIP(ip="203.0.113.10", router_name="unmanaged"))
+
+    router.up = False
+    asyncio.run(pipeline._restore_lost_rules())
+    assert router.rules == set()
+
+    router.up = True
+    router.rules = {"203.0.113.9"}  # the newest block was added after the restart
+    pipeline._next_rule_check = 0
+    asyncio.run(pipeline._restore_lost_rules())
+    assert router.rules == {IP, "203.0.113.9"}
+
+
+def test_a_block_without_a_rollback_record_is_removed(db, router, monkeypatch):
+    pipeline = ResponsePipeline(db=db, router_host="192.0.2.1")
+    monkeypatch.setattr(pipeline, "_decide", decide("allow_and_notify", async_approval=True))
+
+    def broken(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pipeline.approval_manager, "create_checkpoint", broken)
+    threat_id = add_threat(db)
+
+    async def scenario():
+        result = await pipeline.block_threat(threat_id)
+        await asyncio.gather(*pipeline._background_tasks)
+        return result
+
+    assert asyncio.run(scenario()) == "failed"
+    assert router.rules == set()
+    assert db.get_blocked_ips() == []
+
+
+@pytest.mark.parametrize(
+    "answer, expected",
+    [
+        ((True, "INPUT=0\nFORWARD=0"), True),
+        ((True, "INPUT=0\nFORWARD=1"), False),
+        ((True, "INPUT=4\nFORWARD=4"), None),
+        ((True, ""), None),
+        ((False, "timeout"), None),
+    ],
+)
+def test_rule_check_reads_the_router_answer(monkeypatch, answer, expected):
+    async def run(*a, **k):
+        return answer
+
+    monkeypatch.setattr(router_ssh, "_run_command", run)
+    assert asyncio.run(router_ssh.rule_present(IP, "r")) is expected
+
+
+def test_database_is_private(eco_env):
+    path = eco_env / "old.db"
+    path.touch(mode=0o644)
+    path.chmod(0o644)
+    db = Database(path)
+    db.insert_blocked_ip(BlockedIP(ip=IP))
+    for file in eco_env.glob("old.db*"):
+        assert stat.S_IMODE(file.stat().st_mode) == 0o600, file
+    db.close()
+
+
+@pytest.mark.parametrize("name", ["127.0.0.1", "192.168.1.5", "::1", "localhost", "mac.local", "x.ts.net", "ok.example"])
+def test_known_hosts(name):
+    assert _is_known_host(name, {"ok.example"})
+
+
+def test_a_website_name_pointed_here_is_refused(db):
+    async def scenario():
+        async with TestClient(TestServer(create_api(db, ResponsePipeline(db=db)))) as client:
+            return (await client.get("/api/threats", headers={"Host": "evil.example:8088"})).status
+
+    assert asyncio.run(scenario()) == 421
+
+
+def uninstall(home, *args, **env):
+    script = Path(__file__).resolve().parent.parent / "scripts" / "uninstall.sh"
+    fake = home / "bin"
+    fake.mkdir(exist_ok=True)
+    (fake / "pkill").write_text("#!/bin/sh\nexit 1\n")
+    (fake / "pkill").chmod(0o755)
+    return subprocess.run(
+        ["bash", str(script), *args],
+        env={"HOME": str(home), "PATH": f"{fake}:{os.environ['PATH']}", **env},
+        input="",
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_uninstall_asks_even_in_ci(tmp_path):
+    data = tmp_path / ".aegissiem-daemon"
+    data.mkdir()
+    assert uninstall(tmp_path, CI="true").returncode != 0
+    assert data.exists()
+    assert uninstall(tmp_path, "--yes").returncode == 0
+    assert not data.exists()
+
+
+def test_uninstall_refuses_the_home_folder(tmp_path):
+    (tmp_path / "keep").touch()
+    for path in (str(tmp_path), str(tmp_path.parent), f"{tmp_path}/x/..", "/", "relative"):
+        result = uninstall(tmp_path, "--yes", CYBER_HARNESS_STATE_DIR=path)
+        assert result.returncode != 0, path
+        assert (tmp_path / "keep").exists()
+
+
+def test_uninstall_does_not_run_text_in_a_path(tmp_path):
+    odd = tmp_path / "a $(touch hacked) b"
+    odd.mkdir()
+    assert uninstall(tmp_path, "--yes", CYBER_HARNESS_STATE_DIR=str(odd)).returncode == 0
+    assert not odd.exists()
+    assert not Path("hacked").exists()

@@ -250,9 +250,9 @@ def build_receiver(
         logger.info("No usable ecosystem secret; the daemon accepts no hub commands.")
         return None
     if replay_db_path is None:
-        from .ecosystem_bridge import _state_dir
+        from .paths import state_dir
 
-        replay_db_path = _state_dir() / "received_commands.db"
+        replay_db_path = state_dir() / "received_commands.db"
     receiver = build_receiver_from_env(
         APP_NAME,
         policy_engine=policy_engine,

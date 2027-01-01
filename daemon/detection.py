@@ -26,10 +26,12 @@ REALERT_AFTER = timedelta(hours=24)
 # ── Escalation Logic ────────────────────────────────────────────────
 
 def compute_escalation(total_attempts: int, current_level: EscalationLevel) -> EscalationLevel:
-    """Compute the escalation level based on attempt count. Never de-escalates."""
-    if total_attempts >= 50:
-        target = EscalationLevel.INVESTIGATE
-    elif total_attempts >= 20:
+    """Compute the escalation level based on attempt count. Never de-escalates.
+
+    PROFILED is the highest level reached by counting. INVESTIGATE needs an
+    operator's approval (see ResponsePipeline.carry_out).
+    """
+    if total_attempts >= 20:
         target = EscalationLevel.PROFILED
     elif total_attempts >= 10:
         target = EscalationLevel.CONTAIN
@@ -39,7 +41,7 @@ def compute_escalation(total_attempts: int, current_level: EscalationLevel) -> E
         target = EscalationLevel.OBSERVE
 
     # Never de-escalate
-    if target.value > current_level.value:
+    if target.rank > current_level.rank:
         return target
     return current_level
 
@@ -73,8 +75,8 @@ def check_escalation(db: Database, ip: str) -> Optional[EscalationLevel]:
             continue
         peer_level = compute_escalation(peer.total_attempts, peer.escalation_level)
         # Propagate: if main profile is at CONTAIN or above, raise peers to at least ALERT
-        if profile.escalation_level.value >= EscalationLevel.CONTAIN.value:
-            if peer_level.value < EscalationLevel.ALERT.value:
+        if profile.escalation_level.rank >= EscalationLevel.CONTAIN.rank:
+            if peer_level.rank < EscalationLevel.ALERT.rank:
                 peer.escalation_level = EscalationLevel.ALERT
                 db.upsert_profile(peer)
                 logger.info("Propagated ALERT to subnet peer %s", peer.ip)
