@@ -38,12 +38,12 @@
 - **Router Syslog Parsing** — Classify ASUS router syslog events: login attempts, deauth floods, DNS rebinding, firewall drops
 - **Threat Detection** — Identify brute force attacks, port scans, suspicious DNS queries, ARP poisoning
 - **Attacker Profiling** — Build behavioral profiles: attack windows, techniques, confidence scores
-- **Ollama-Powered Analysis** — Delegate deep pattern analysis to the local `qwen2.5-coder` model via `skills/ollama-inference.md`
+- **Ollama-Powered Analysis** — Delegate deep pattern analysis to the local `qwen2.5-coder` model via `skills/ollama-inference/SKILL.md`
 - **Report Generation** — Produce structured threat reports with severity ratings and recommended responses
 - **Data Source Integration** — Reads from `vault/threat-data/*.json`, `~/.aegissiem-daemon/aegissiem.db`, and live syslog files
 
 ### 🔵 Network Guardian
-- **IP Blocking/Unblocking** — Apply and remove iptables rules on ASUS routers via SSH using `skills/router-management.md`
+- **IP Blocking/Unblocking** — Apply and remove iptables rules on ASUS routers via SSH using `skills/router-management/SKILL.md`
 - **Honeypot Management** — Manage SSH (2222), HTTP (8443), and Telnet (2323) listener deployment decisions
 - **Approval Workflows** — Orchestrate the PROCEED/STOP decision flow for automated response actions
 - **Block Record Management** — Track blocked IPs with timestamps, reasons, and deadlines in AegisSIEM database
@@ -94,7 +94,7 @@
 | **Threat Watcher** | `PreToolUse(any)` — async | Reads `vault/threat-data/` for recent high-severity threats and injects them as context before each tool use |
 | **IOC Extractor** | `PostToolUse(Bash\|Read\|Grep)` — async | Extracts IPv4, domains, SHA-256/SHA-1/MD5, URLs, emails — deduplicates and appends to `vault/iocs.csv` |
 | **Ecosystem Publisher** | `PostToolUse(Bash)` — async | Detects `iptables` block/unblock commands and publishes events to the appEcosystem registry |
-| **Session Sanitizer** | `Stop` | Detects 16 credential types (private keys, API tokens, hashes, passwords) — redacts and logs to `vault/sanitization-log.json` |
+| **Session Sanitizer** | `Stop` | Detects 16 credential types (private keys, API tokens, hashes, passwords) — warns, and logs the kind found to `vault/sanitization-log.json` |
 
 ---
 

@@ -20,17 +20,14 @@
 
 const fs = require('fs');
 const path = require('path');
+const { vaultDir, readInput, textOf } = require('./lib/project-dir');
 
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
 
 /** Output CSV file for extracted IOCs. */
-const IOC_FILE = path.resolve(
-  process.env.CYBER_AGENTS_ROOT || path.resolve(__dirname, '..', '..'),
-  'vault',
-  'iocs.csv'
-);
+const IOC_FILE = path.join(vaultDir(), 'iocs.csv');
 
 /** CSV header row. */
 const CSV_HEADER = 'timestamp,type,value,source_tool,context,confidence\n';
@@ -288,28 +285,12 @@ function extractIOCs(text, sourceTool) {
  * Claude Code passes PostToolUse data as JSON on stdin.
  */
 async function main() {
-  const chunks = [];
-  for await (const chunk of process.stdin) {
-    chunks.push(chunk);
-  }
-  const input = Buffer.concat(chunks).toString('utf-8').trim();
+  const toolData = (await readInput()) || {};
+  const toolName = toolData.tool_name || 'unknown';
+  // tool_response is text or an object, depending on the tool.
+  const toolOutput = textOf(toolData.tool_response);
 
-  if (!input) {
-    process.exit(0);
-  }
-
-  let toolData;
-  try {
-    toolData = JSON.parse(input);
-  } catch {
-    // If not JSON, treat raw text as tool output
-    toolData = { tool_name: 'unknown', tool_output: input };
-  }
-
-  const toolName = toolData.tool_name || toolData.tool || 'unknown';
-  const toolOutput = toolData.tool_output || toolData.output || toolData.result || '';
-
-  if (!toolOutput || typeof toolOutput !== 'string') {
+  if (!toolOutput) {
     process.exit(0);
   }
 

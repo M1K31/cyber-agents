@@ -40,10 +40,10 @@ Active incident confirmed   → Incident Responder
 
 Domain knowledge guides that agents reference for detailed procedures. Load the relevant skill when performing specialized work.
 
-- `cyber-agents/skills/kali-linux-tooling.md` — Nmap, Metasploit, Burp Suite best practices
-- `cyber-agents/skills/macos-tooling.md` — Homebrew security toolkit, macOS forensics
-- `cyber-agents/skills/defense-evasion.md` — LOLBins, obfuscation, AV/EDR bypass + detection indicators
-- `cyber-agents/skills/yara-rule-creation.md` — YARA rule syntax, performance, testing methodology
+- `cyber-agents/skills/kali-linux-tooling/SKILL.md` — Nmap, Metasploit, Burp Suite best practices
+- `cyber-agents/skills/macos-tooling/SKILL.md` — Homebrew security toolkit, macOS forensics
+- `cyber-agents/skills/defense-evasion/SKILL.md` — LOLBins, obfuscation, AV/EDR bypass + detection indicators
+- `cyber-agents/skills/yara-rule-creation/SKILL.md` — YARA rule syntax, performance, testing methodology
 
 ---
 
@@ -106,7 +106,7 @@ Hooks fire automatically on Claude Code lifecycle events. Configured in `cyber-a
 |------|-------|--------|----------|
 | Scope Check | PreToolUse (Bash) | `cyber-agents/scripts/hooks/pre-command-scope-check.js` | Blocks out-of-scope offensive commands |
 | IOC Extractor | PostToolUse | `cyber-agents/scripts/hooks/ioc-extractor.js` | Parses IPs, domains, hashes → `vault/iocs.csv` |
-| Session Sanitizer | Stop | `cyber-agents/scripts/hooks/post-session-sanitize.js` | Redacts credentials from session context |
+| Session Sanitizer | Stop | `cyber-agents/scripts/hooks/post-session-sanitize.js` | Warns about credentials in the last answer |
 
 ---
 

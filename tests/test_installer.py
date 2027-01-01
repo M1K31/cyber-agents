@@ -1,0 +1,130 @@
+"""The installer puts files where Claude Code reads them, and uninstall leaves the user's own alone."""
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from installer import cli
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def run(monkeypatch, *args):
+    monkeypatch.setattr(sys, "argv", ["cyber-harness", *map(str, args)])
+    cli.main()
+
+
+def tree(root):
+    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def test_every_shipped_file_is_listed():
+    for name, comp in cli.COMPONENTS.items():
+        for src, _ in cli._component_files(name):
+            assert src.is_file(), f"{src} is listed but missing"
+    for folder in ("agents", "skills", "commands", "rules", "contexts", "scripts/hooks", "mcp-servers", "dashboard"):
+        name = "hooks" if folder == "scripts/hooks" else folder
+        shipped = {
+            str(p.relative_to(REPO / folder))
+            for p in (REPO / folder).rglob("*")
+            if p.is_file() and "__pycache__" not in p.parts and not p.name.startswith(".")
+        }
+        assert shipped == set(cli.COMPONENTS[name]["files"])
+
+
+def test_install_uses_the_places_claude_code_reads(tmp_path, monkeypatch):
+    run(monkeypatch, "install", tmp_path)
+    assert (tmp_path / ".claude/agents/log-analyst.md").exists()
+    assert (tmp_path / ".claude/commands/scan.md").exists()
+    assert (tmp_path / ".claude/skills/syslog-analysis/SKILL.md").exists()
+    settings = json.loads((tmp_path / ".claude/settings.json").read_text())
+    assert settings["hooks"]["PreToolUse"][0]["matcher"] == "Bash"
+    for entries in settings["hooks"].values():
+        for command in cli._hook_commands(entries):
+            script = command.split('"')[1].replace("$CLAUDE_PROJECT_DIR", str(tmp_path))
+            assert Path(script).is_file(), command
+    assert set(json.loads((tmp_path / ".mcp.json").read_text())["mcpServers"]) == {"aegissiem", "ecosystem"}
+
+
+def test_installed_scope_hook_blocks_an_out_of_scope_target(tmp_path, monkeypatch):
+    run(monkeypatch, "install", tmp_path)
+    settings = json.loads((tmp_path / ".claude/settings.json").read_text())
+    command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    call = {"tool_name": "Bash", "tool_input": {"command": "nmap 203.0.113.9"}}
+    result = subprocess.run(
+        command,
+        shell=True,
+        input=json.dumps(call),
+        capture_output=True,
+        text=True,
+        env={"PATH": __import__("os").environ["PATH"], "CLAUDE_PROJECT_DIR": str(tmp_path)},
+    )
+    assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_install_then_uninstall_gives_back_the_same_project(tmp_path, monkeypatch):
+    (tmp_path / ".claude/agents").mkdir(parents=True)
+    (tmp_path / ".claude/agents/mine.md").write_text("mine")
+    (tmp_path / ".claude/agents/threat-hunter.md").write_text("my own hunter")
+    (tmp_path / "rules").mkdir()
+    (tmp_path / "rules/opsec.md").write_text("my rules")
+    (tmp_path / "CLAUDE.md").write_text("# My project\n")
+    hook = {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo mine"}]}
+    (tmp_path / ".claude/settings.json").write_text(
+        json.dumps({"model": "opus", "hooks": {"PreToolUse": [hook]}}, indent=2) + "\n"
+    )
+    (tmp_path / ".mcp.json").write_text(json.dumps({"mcpServers": {"mine": {"command": "x"}}}, indent=2) + "\n")
+    before = tree(tmp_path)
+
+    run(monkeypatch, "install", tmp_path)
+    run(monkeypatch, "install", tmp_path)  # a second run adds nothing twice
+    settings = json.loads((tmp_path / ".claude/settings.json").read_text())
+    commands = [c for e in settings["hooks"].values() for c in cli._hook_commands(e)]
+    assert "echo mine" in commands and len(commands) == len(set(commands)) == 6
+
+    run(monkeypatch, "uninstall", tmp_path)
+    assert tree(tmp_path) == before
+
+
+def test_uninstall_keeps_changed_files_and_collected_data(tmp_path, monkeypatch):
+    run(monkeypatch, "install", tmp_path)
+    (tmp_path / "scripts/authorized_scope.json").write_text('{"mine": true}')
+    (tmp_path / "vault/iocs.csv").write_text("data")
+    run(monkeypatch, "uninstall", tmp_path)
+    assert set(tree(tmp_path)) == {"scripts/authorized_scope.json", "vault/iocs.csv"}
+
+
+def test_force_saves_the_users_version(tmp_path, monkeypatch):
+    (tmp_path / "CLAUDE.md").write_text("# My project\n")
+    run(monkeypatch, "install", tmp_path, "--force")
+    run(monkeypatch, "install", tmp_path, "--force")
+    run(monkeypatch, "uninstall", tmp_path)
+    assert tree(tmp_path) == {"CLAUDE.md.before-cyber-harness": b"# My project\n"}
+
+
+def test_unreadable_settings_stop_the_install_before_it_writes(tmp_path, monkeypatch):
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude/settings.json").write_text("{ broken")
+    with pytest.raises(SystemExit):
+        run(monkeypatch, "install", tmp_path)
+    assert set(tree(tmp_path)) == {".claude/settings.json"}
+
+
+def test_older_install_is_moved_or_removed(tmp_path, monkeypatch):
+    content = b"old shipped file"
+    monkeypatch.setattr(
+        cli, "_legacy_files", lambda t: {"agents/log-analyst.md": cli._digest(t / "agents/log-analyst.md")}
+    )
+    (tmp_path / "agents").mkdir()
+    (tmp_path / "agents/log-analyst.md").write_bytes(content)
+    (tmp_path / "agents/mine.md").write_text("mine")
+    run(monkeypatch, "install", tmp_path)
+    assert not (tmp_path / "agents/log-analyst.md").exists()
+    assert (tmp_path / "agents/mine.md").exists()
+
+
+def test_harness_folder_is_refused(monkeypatch):
+    with pytest.raises(SystemExit):
+        run(monkeypatch, "uninstall", cli.HARNESS_ROOT)

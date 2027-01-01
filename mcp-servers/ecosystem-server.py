@@ -38,23 +38,17 @@ def _signed_headers(method: str, url: str, body: dict | None = None) -> dict:
 def handle_tool_call(name, arguments):
     try:
         if name == "publish_event":
-            event_type = arguments["event_type"]
-            data = arguments.get("data", {})
-            url = f"{REGISTRY_URL}/events/publish"
-            payload = {
-                "event_type": event_type,
-                "source": "aegissiem_daemon",
-                "data": data,
-            }
-            headers = _signed_headers("POST", url, payload)
-            if not headers:
-                # Signing failed (e.g. ECOSYSTEM_SECRET missing). Surface the local
-                # configuration error instead of silently sending an unsigned request
-                # the registry would reject anyway.
-                return {"success": False, "error": "Request signing failed (missing ecosystem secret?); not sending unsigned"}
+            _ensure_ecosystem_auth()
+            from ecosystem_auth.tokens import get_ecosystem_secret
+            from ecosystem_client.contracts import build_event_envelope_v2
+
+            # The Hub checks the signature inside the event, not one on the request.
+            envelope = build_event_envelope_v2(
+                arguments["event_type"], "aegissiem_daemon", arguments.get("data", {}), get_ecosystem_secret()
+            )
             with httpx.Client(timeout=10) as client:
-                resp = client.post(url, json=payload, headers=headers)
-                return {"success": resp.status_code == 200, "status_code": resp.status_code}
+                resp = client.post(f"{REGISTRY_URL}/events/publish", json=envelope)
+                return {"success": resp.is_success, "status_code": resp.status_code}
 
         elif name == "get_policy_state":
             with httpx.Client(timeout=5) as client:

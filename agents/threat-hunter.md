@@ -131,7 +131,7 @@ For each confirmed or high-confidence finding:
    - Snort/Suricata: network traffic signature (C2, exfil, exploit payloads)
 
 2. WRITE rule following format standards:
-   - Reference skills/yara-rule-creation.md for YARA syntax
+   - Reference the `yara-rule-creation` skill for YARA syntax
    - Include metadata: author, date, description, ATT&CK reference, severity
    - Optimize for performance (see skills for tuning guidance)
 

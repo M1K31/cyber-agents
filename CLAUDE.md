@@ -18,13 +18,13 @@ This is a cybersecurity-focused Claude Code agent harness. It provides specializ
 
 ## Available Skills
 
-- `skills/kali-linux-tooling.md` — Kali Linux pentesting suite workflows
-- `skills/macos-tooling.md` — macOS/Linux security tooling
-- `skills/defense-evasion.md` — Evasion techniques (LOLBins, obfuscation, AV/EDR bypass)
-- `skills/yara-rule-creation.md` — YARA rule syntax, best practices, performance
-- `skills/ollama-inference.md` — Ollama qwen2.5-coder API patterns for LLM analysis
-- `skills/syslog-analysis.md` — ASUS router syslog patterns and detection thresholds
-- `skills/router-management.md` — SSH-based router iptables and syslog management
+- `skills/kali-linux-tooling/SKILL.md` — Kali Linux pentesting suite workflows
+- `skills/macos-tooling/SKILL.md` — macOS/Linux security tooling
+- `skills/defense-evasion/SKILL.md` — Evasion techniques (LOLBins, obfuscation, AV/EDR bypass)
+- `skills/yara-rule-creation/SKILL.md` — YARA rule syntax, best practices, performance
+- `skills/ollama-inference/SKILL.md` — Ollama qwen2.5-coder API patterns for LLM analysis
+- `skills/syslog-analysis/SKILL.md` — ASUS router syslog patterns and detection thresholds
+- `skills/router-management/SKILL.md` — SSH-based router iptables and syslog management
 
 ## Available Commands
 
@@ -57,13 +57,13 @@ All agents MUST comply with the enforceable rules in `rules/`:
 
 ## Hooks (Automation Scripts)
 
-Registered in `hooks/hooks.json`. These Node.js scripts fire automatically during Claude Code lifecycle events:
+Registered in `hooks/hooks.json` (plugin) or `.claude/settings.json` (`cyber-harness install`). These Node.js scripts fire automatically during Claude Code lifecycle events:
 
 | Hook | Event | Script | Purpose |
 |------|-------|--------|---------|
-| Scope Check | PreToolUse (Bash) | `scripts/hooks/pre-command-scope-check.js` | Blocks out-of-scope offensive commands against `scripts/authorized_scope.json` |
+| Scope Check | PreToolUse (Bash) | `scripts/hooks/pre-command-scope-check.js` | Refuses offensive commands aimed outside `scripts/authorized_scope.json` |
 | IOC Extractor | PostToolUse (Bash, Read, Grep) | `scripts/hooks/ioc-extractor.js` | Parses tool output for IPs, domains, hashes → appends to `vault/iocs.csv` |
-| Session Sanitizer | Stop | `scripts/hooks/post-session-sanitize.js` | Redacts private keys, passwords, API tokens from session context |
+| Session Sanitizer | Stop | `scripts/hooks/post-session-sanitize.js` | Warns about private keys, passwords and API tokens in the last answer, and logs the kind found |
 | Threat Watcher | PreToolUse (any) | `scripts/hooks/threat-data-watcher.js` | Injects recent high-severity threats as agent context |
 | Ecosystem Publisher | PostToolUse (Bash) | `scripts/hooks/ecosystem-event-publisher.js` | Publishes block/unblock events to ecosystem registry |
 
@@ -116,7 +116,7 @@ This harness uses qwen2.5-coder via Ollama for offline LLM inference. Before sta
 2. Source environment: `source scripts/ollama-env.sh`
 3. Start Claude Code: `claude`
 
-The `skills/ollama-inference.md` skill provides curl patterns for all agents to call the model.
+The `skills/ollama-inference/SKILL.md` skill provides curl patterns for all agents to call the model.
 
 ## Coding Conventions
 

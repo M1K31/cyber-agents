@@ -14,14 +14,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
-
-# Source directory: the cyber-agents root.
-# Works for both editable installs (pip install -e .) and direct execution.
-HARNESS_ROOT = Path(__file__).parent.parent
+from typing import Any
 
 def _find_harness_root() -> Path:
     """Locate the harness root directory containing agents/, skills/, etc."""
@@ -34,19 +33,25 @@ def _find_harness_root() -> Path:
     if marker.exists():
         return Path(marker.read_text().strip())
     # 3. Environment variable override
-    import os
     env_root = os.environ.get("CYBER_HARNESS_ROOT")
     if env_root:
         return Path(env_root)
-    # 4. Fallback to the default
-    return candidate
+    # 4. Installed package
+    return candidate / "cyber_agents_assets"
+
 
 HARNESS_ROOT = _find_harness_root()
+
+MANIFEST = ".cyber-harness.json"
+SETTINGS = ".claude/settings.json"
+MCP_FILE = ".mcp.json"
+BACKUP_SUFFIX = ".before-cyber-harness"
 
 # Components available for installation
 COMPONENTS = {
     "agents": {
         "source": "agents",
+        "target": ".claude/agents",
         "files": [
             "log-analyst.md",
             "network-guardian.md",
@@ -59,18 +64,20 @@ COMPONENTS = {
     },
     "skills": {
         "source": "skills",
+        "target": ".claude/skills",
         "files": [
-            "ollama-inference.md",
-            "syslog-analysis.md",
-            "router-management.md",
-            "kali-linux-tooling.md",
-            "macos-tooling.md",
-            "defense-evasion.md",
-            "yara-rule-creation.md",
+            "ollama-inference/SKILL.md",
+            "syslog-analysis/SKILL.md",
+            "router-management/SKILL.md",
+            "kali-linux-tooling/SKILL.md",
+            "macos-tooling/SKILL.md",
+            "defense-evasion/SKILL.md",
+            "yara-rule-creation/SKILL.md",
         ],
     },
     "commands": {
         "source": "commands",
+        "target": ".claude/commands",
         "files": [
             "analyze.md",
             "block.md",
@@ -101,6 +108,9 @@ COMPONENTS = {
             "post-session-sanitize.js",
             "threat-data-watcher.js",
             "ecosystem-event-publisher.js",
+            "lib/command-parser.js",
+            "lib/ip-ranges.js",
+            "lib/project-dir.js",
         ],
     },
     "mcp-configs": {
@@ -122,7 +132,7 @@ COMPONENTS = {
     },
     "dashboard": {
         "source": "dashboard",
-        "files": ["index.html", "style.css", "app.js"],
+        "files": ["index.html", "style.css", "app.js", "confirm.js"],
     },
     "scripts": {
         "source": "scripts",
@@ -161,112 +171,159 @@ def log(msg: str, level: str = "info"):
     print(f"{prefix.get(level, '  ')} {msg}")
 
 
-def install_component(
-    name: str, target_dir: Path, force: bool = False
-) -> tuple[int, int]:
-    """Install a component's files into the target directory.
-    Returns (installed_count, skipped_count).
-    """
+def _digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _component_files(name: str) -> list[tuple[Path, str]]:
+    """Each file of a component: where it comes from, and its path inside the project."""
     comp = COMPONENTS[name]
-    source_dir = HARNESS_ROOT / comp["source"]
-    target_sub = target_dir / comp["source"]
-    target_sub.mkdir(parents=True, exist_ok=True)
+    folder = comp.get("target", comp["source"])
+    return [(HARNESS_ROOT / comp["source"] / f, f"{folder}/{f}") for f in comp["files"]]
 
-    installed = 0
-    skipped = 0
 
-    for filename in comp["files"]:
-        src = source_dir / filename
-        dst = target_sub / filename
+def _load_manifest(target: Path) -> dict[str, Any]:
+    """What the installer put into the project: files with checksums, hooks and MCP servers."""
+    manifest: dict[str, Any] = {"files": {}, "hooks": [], "mcp": {}, "claude_md_section": ""}
+    path = target / MANIFEST
+    if path.exists():
+        manifest.update(json.loads(path.read_text()))
+    return manifest
 
-        if not src.exists():
-            log(f"{name}/{filename}: source not found", "err")
-            skipped += 1
+
+def _save_manifest(target: Path, manifest: dict[str, Any]) -> None:
+    (target / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n")
+
+
+def _legacy_files(target: Path) -> dict[str, str]:
+    """Unchanged files from an install made before the manifest existed."""
+    known = json.loads((Path(__file__).parent / "legacy_files.json").read_text())
+    return {rel: sha for rel, sha in known.items() if (target / rel).is_file() and _digest(target / rel) == sha}
+
+
+def _remove(target: Path, rel: str) -> None:
+    """Delete one file, and the folders that are empty after it."""
+    path = target / rel
+    path.unlink()
+    for parent in path.parents:
+        if parent == target or any(parent.iterdir()):
+            break
+        parent.rmdir()
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    """An existing JSON settings file. Stops rather than replace one that can't be read."""
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"Error: {path} is not valid JSON ({exc}). Fix it and run the command again.") from exc
+    if not isinstance(data, dict):
+        raise SystemExit(f"Error: {path} does not hold a JSON object. Fix it and run the command again.")
+    return data
+
+
+def _write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n")
+
+
+def _install_file(content: bytes, src: Path, target: Path, rel: str, manifest: dict[str, Any], force: bool) -> bool:
+    """Write one file. A file the user made or changed is kept, or backed up with --force."""
+    dst = target / rel
+    ours = manifest["files"]
+    if dst.exists() and dst.read_bytes() != content and _digest(dst) != ours.get(rel):
+        if not force:
+            log(f"{rel}: has your changes, kept (use --force to replace it)", "skip")
+            return False
+        backup = dst.with_name(dst.name + BACKUP_SUFFIX)
+        if not backup.exists():
+            shutil.copy2(dst, backup)
+            log(f"{rel}: your version saved as {backup.name}", "ok")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes(content)
+    shutil.copymode(src, dst)
+    ours[rel] = _digest(dst)
+    log(rel, "ok")
+    return True
+
+
+def install_component(name: str, target: Path, manifest: dict[str, Any], force: bool = False) -> tuple[int, int]:
+    """Install a component's files. Returns (installed_count, skipped_count)."""
+    results = [
+        _install_file(src.read_bytes(), src, target, rel, manifest, force) for src, rel in _component_files(name)
+    ]
+    return sum(results), len(results) - sum(results)
+
+
+def _hook_commands(entries: list[dict[str, Any]]) -> list[str]:
+    return [h.get("command", "") for entry in entries for h in entry.get("hooks", [])]
+
+
+def _without_hooks(settings: dict[str, Any], commands: list[str]) -> dict[str, Any]:
+    """The same settings without the hooks that run one of these commands."""
+    hooks: dict[str, Any] = {}
+    for event, entries in settings.get("hooks", {}).items():
+        kept = []
+        for entry in entries:
+            left = [h for h in entry.get("hooks", []) if h.get("command") not in commands]
+            if left or not entry.get("hooks"):
+                kept.append({**entry, "hooks": left})
+        if kept:
+            hooks[event] = kept
+    result = {k: v for k, v in settings.items() if k != "hooks"}
+    return {**result, "hooks": hooks} if hooks else result
+
+
+def install_hooks(target: Path, manifest: dict[str, Any]) -> None:
+    """Register the hooks in .claude/settings.json, next to any the project already has."""
+    text = (HARNESS_ROOT / "hooks" / "hooks.json").read_text()
+    ours = json.loads(text.replace("${CLAUDE_PLUGIN_ROOT}", "$CLAUDE_PROJECT_DIR"))["hooks"]
+    commands = [c for entries in ours.values() for c in _hook_commands(entries)]
+
+    path = target / SETTINGS
+    settings = _without_hooks(_read_json(path), commands + manifest["hooks"])
+    for event, entries in ours.items():
+        settings.setdefault("hooks", {}).setdefault(event, []).extend(entries)
+    _write_json(path, settings)
+    manifest["hooks"] = commands
+    log(f"{SETTINGS}: {len(commands)} hooks registered", "ok")
+
+
+def install_mcp(target: Path, manifest: dict[str, Any]) -> None:
+    """Register the two bundled MCP servers in .mcp.json."""
+    path = target / MCP_FILE
+    config = _read_json(path)
+    servers = config.setdefault("mcpServers", {})
+    for name in ("aegissiem", "ecosystem"):
+        entry = {
+            # The Python that has the harness installed, unless the variable names another.
+            "command": f"${{CYBER_HARNESS_PYTHON:-{sys.executable}}}",
+            "args": [f"${{CLAUDE_PROJECT_DIR:-.}}/mcp-servers/{name}-server.py"],
+        }
+        if name in servers and servers[name] not in (entry, manifest["mcp"].get(name)):
+            log(f"{MCP_FILE}: {name} is already set up differently, kept", "skip")
             continue
-
-        if dst.exists() and not force:
-            log(f"{name}/{filename}: exists (use --force to overwrite)", "skip")
-            skipped += 1
-            continue
-
-        shutil.copy2(src, dst)
-        log(f"{name}/{filename}", "ok")
-        installed += 1
-
-    return installed, skipped
+        servers[name] = manifest["mcp"][name] = entry
+        log(f"{MCP_FILE}: {name}", "ok")
+    _write_json(path, config)
 
 
-def install_hooks_json(target_dir: Path, force: bool = False):
-    """Install or merge hooks.json into the target project."""
-    src = HARNESS_ROOT / "hooks" / "hooks.json"
-    target_hooks_dir = target_dir / "hooks"
-    target_hooks_dir.mkdir(parents=True, exist_ok=True)
-    dst = target_hooks_dir / "hooks.json"
-
-    if not src.exists():
-        log("hooks.json: source not found", "err")
-        return
-
-    if dst.exists() and not force:
-        # Merge: add our hooks to existing
-        try:
-            existing = json.loads(dst.read_text())
-            new_hooks = json.loads(src.read_text())
-
-            for event_type, hook_list in new_hooks.get("hooks", {}).items():
-                if event_type not in existing.get("hooks", {}):
-                    existing.setdefault("hooks", {})[event_type] = hook_list
-                else:
-                    # Add hooks that don't already exist (by command)
-                    existing_cmds = set()
-                    for entry in existing["hooks"][event_type]:
-                        for h in entry.get("hooks", []):
-                            existing_cmds.add(h.get("command", ""))
-
-                    for entry in hook_list:
-                        new_entry_hooks = []
-                        for h in entry.get("hooks", []):
-                            if h.get("command", "") not in existing_cmds:
-                                new_entry_hooks.append(h)
-                        if new_entry_hooks:
-                            existing["hooks"][event_type].append(
-                                {**entry, "hooks": new_entry_hooks}
-                            )
-
-            dst.write_text(json.dumps(existing, indent=2) + "\n")
-            log("hooks.json: merged with existing", "ok")
-        except (json.JSONDecodeError, KeyError) as e:
-            log(f"hooks.json: merge failed ({e}), skipping", "err")
-    else:
-        shutil.copy2(src, dst)
-        log("hooks.json: installed", "ok")
-
-
-def install_claude_md(target_dir: Path, profile: str, force: bool = False):
-    """Install or update CLAUDE.md in the target project."""
-    src = HARNESS_ROOT / "CLAUDE.md"
-    dst = target_dir / "CLAUDE.md"
-
-    if dst.exists() and not force:
-        # Append a section pointing to the harness
-        content = dst.read_text()
-        marker = "## Cyber Claude Harness"
-        if marker in content:
-            log("CLAUDE.md: harness section already present", "skip")
-            return
-
-        harness_section = f"""
-{marker}
+CLAUDE_MD_SECTION = """
+## Cyber Claude Harness
 
 This project includes the Cyber Claude Harness for cybersecurity operations.
-See the full harness documentation in the installed components.
+
+All agents must follow the rules in `rules/` (opsec, safe-harbor, data-handling, reporting-standards).
 
 ### Installed Components
-- Agents: `agents/` (log-analyst, network-guardian, knowledge-agent, etc.)
-- Skills: `skills/` (ollama-inference, syslog-analysis, router-management, etc.)
+- Agents: `.claude/agents/` (log-analyst, network-guardian, knowledge-agent, etc.)
+- Skills: `.claude/skills/` (ollama-inference, syslog-analysis, router-management, etc.)
 - Commands: `/analyze`, `/block`, `/status`, `/triage`, `/scan`, `/hunt`
-- Hooks: `scripts/hooks/` (scope check, IOC extractor, threat watcher, etc.)
-- MCP Servers: `mcp-servers/` (aegissiem, ecosystem)
+- Hooks: `scripts/hooks/`, registered in `.claude/settings.json`
+- MCP Servers: `mcp-servers/`, registered in `.mcp.json`
+- Engagement scope: `scripts/authorized_scope.json`
 
 ### Ollama Integration
 1. Ensure Ollama is running: `scripts/ensure-ollama.sh`
@@ -278,147 +335,192 @@ Start: `aegissiem-daemon` (or `python -m daemon.aegissiem_daemon`)
 Config: `~/.aegissiem-daemon/config.yml`
 Dashboard: `http://localhost:8088`
 """
-        dst.write_text(content + harness_section)
-        log("CLAUDE.md: appended harness section", "ok")
-    else:
-        shutil.copy2(src, dst)
-        log("CLAUDE.md: installed", "ok")
 
 
-def install_vault(target_dir: Path):
+def install_claude_md(target: Path, manifest: dict[str, Any], force: bool = False) -> None:
+    """Create CLAUDE.md, or add a section to the one the project has. Never replaces the user's text."""
+    src = HARNESS_ROOT / "CLAUDE.md"
+    dst = target / "CLAUDE.md"
+    content = src.read_text()
+    for name in ("agents", "skills", "commands"):
+        content = content.replace(f"`{name}/", f"`.claude/{name}/")
+    content = content.replace("`hooks/hooks.json`", f"`{SETTINGS}`")
+
+    if not dst.exists() or force or _digest(dst) == manifest["files"].get("CLAUDE.md"):
+        _install_file(content.encode(), src, target, "CLAUDE.md", manifest, force)
+        return
+
+    existing = dst.read_text()
+    previous = manifest["claude_md_section"]
+    if previous and previous in existing:
+        existing = existing.replace(previous, "")
+    elif "## Cyber Claude Harness" in existing or existing == content:
+        log("CLAUDE.md: harness section already present", "skip")
+        return
+    dst.write_text(existing + CLAUDE_MD_SECTION)
+    manifest["claude_md_section"] = CLAUDE_MD_SECTION
+    log("CLAUDE.md: harness section added", "ok")
+
+
+def install_vault(target: Path) -> None:
     """Create vault directories for data storage."""
-    vault = target_dir / "vault"
-    (vault / "threat-data").mkdir(parents=True, exist_ok=True)
+    (target / "vault" / "threat-data").mkdir(parents=True, exist_ok=True)
     log("vault/threat-data/: created", "ok")
 
 
-def install_authorized_scope(target_dir: Path):
-    """Install authorized_scope.json if not present."""
+def install_authorized_scope(target: Path, manifest: dict[str, Any]) -> None:
+    """Install authorized_scope.json if not present. An existing one is never touched."""
     src = HARNESS_ROOT / "scripts" / "authorized_scope.json"
-    dst = target_dir / "scripts" / "authorized_scope.json"
-    if src.exists() and not dst.exists():
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
-        log("scripts/authorized_scope.json: installed", "ok")
+    rel = "scripts/authorized_scope.json"
+    if (target / rel).exists():
+        log(f"{rel}: yours, kept", "skip")
+    else:
+        _install_file(src.read_bytes(), src, target, rel, manifest, False)
 
 
-def cmd_install(args):
-    """Install harness components into a target project."""
+def _target(args: argparse.Namespace) -> Path:
     target = Path(args.target).resolve()
-    profile_name = args.profile
-    force = args.force
+    if not target.is_dir():
+        raise SystemExit(f"Error: target directory does not exist: {target}")
+    return target
 
-    if not target.exists():
-        print(f"Error: target directory does not exist: {target}")
-        sys.exit(1)
 
-    if profile_name not in PROFILES:
-        print(f"Error: unknown profile '{profile_name}'. Available: {', '.join(PROFILES.keys())}")
-        sys.exit(1)
+def _not_the_harness_itself(target: Path) -> None:
+    if target == HARNESS_ROOT.resolve():
+        raise SystemExit("Error: this is the harness's own folder. Name the project to work on.")
 
-    profile = PROFILES[profile_name]
-    print(f"\nInstalling Cyber Claude Harness ({profile_name})")
+
+def cmd_install(args: argparse.Namespace) -> None:
+    """Install harness components into a target project."""
+    target = _target(args)
+    _not_the_harness_itself(target)
+    profile = PROFILES[args.profile]
+    print(f"\nInstalling Cyber Claude Harness ({args.profile})")
     print(f"  Profile: {profile['description']}")
     print(f"  Target:  {target}")
-    print(f"  Force:   {force}")
-    print()
+    print(f"  Force:   {args.force}\n")
 
-    total_installed = 0
-    total_skipped = 0
+    # Checked before anything is written.
+    _read_json(target / SETTINGS)
+    _read_json(target / MCP_FILE)
 
-    for comp_name in profile["components"]:
-        print(f"[{comp_name}]")
-        installed, skipped = install_component(comp_name, target, force)
-        total_installed += installed
-        total_skipped += skipped
+    manifest = _load_manifest(target)
+    legacy = {} if (target / MANIFEST).exists() else _legacy_files(target)
+    manifest["files"].update(legacy)
+    installed = skipped = 0
+    try:
+        for name in profile["components"]:
+            print(f"[{name}]")
+            done, kept = install_component(name, target, manifest, args.force)
+            installed += done
+            skipped += kept
 
-    print("\n[hooks.json]")
-    install_hooks_json(target, force)
+        print("\n[project settings]")
+        install_hooks(target, manifest)
+        install_mcp(target, manifest)
+        install_claude_md(target, manifest, args.force)
+        install_vault(target)
+        install_authorized_scope(target, manifest)
 
-    print("\n[CLAUDE.md]")
-    install_claude_md(target, profile_name, force)
+        # Earlier versions used folders that Claude Code does not read.
+        for rel in legacy:
+            if rel.split("/")[0] in ("agents", "skills", "commands", "hooks"):
+                _remove(target, rel)
+                del manifest["files"][rel]
+                log(f"{rel}: old copy removed", "ok")
+    finally:
+        _save_manifest(target, manifest)
 
-    print("\n[vault]")
-    install_vault(target)
-
-    print("\n[authorized_scope]")
-    install_authorized_scope(target)
-
-    print(f"\nDone. Installed {total_installed} files, skipped {total_skipped}.")
-    print(f"\nNext steps:")
+    print(f"\nDone. Installed {installed} files, skipped {skipped}.")
+    print("\nNext steps:")
     print(f"  1. cd {target}")
-    print(f"  2. ./scripts/ensure-ollama.sh        # Ensure Ollama + qwen2.5-coder")
-    print(f"  3. source scripts/ollama-env.sh       # Configure Claude Code env")
-    print(f"  4. aegissiem-daemon &                 # Start daemon (optional)")
-    print(f"  5. claude                             # Launch Claude Code")
+    print("  2. Put your engagement's targets in scripts/authorized_scope.json")
+    print("  3. ./scripts/ensure-ollama.sh        # Ensure Ollama + qwen2.5-coder")
+    print("  4. source scripts/ollama-env.sh       # Configure Claude Code env")
+    print("  5. aegissiem-daemon &                 # Start daemon (optional)")
+    print("  6. claude                             # Launch Claude Code")
 
 
-def cmd_status(args):
+def cmd_status(args: argparse.Namespace) -> None:
     """Show installation status for a target project."""
-    target = Path(args.target).resolve()
-
-    if not target.exists():
-        print(f"Error: directory does not exist: {target}")
-        sys.exit(1)
-
-    print(f"\nCyber Claude Harness — Installation Status")
+    target = _target(args)
+    manifest = _load_manifest(target)
+    print("\nCyber Claude Harness — Installation Status")
     print(f"Target: {target}\n")
 
-    for comp_name, comp in COMPONENTS.items():
-        source_dir = comp["source"]
-        present = 0
-        total = len(comp["files"])
-        for filename in comp["files"]:
-            if (target / source_dir / filename).exists():
-                present += 1
-        status = "complete" if present == total else f"{present}/{total}"
-        icon = "+" if present == total else ("~" if present > 0 else "-")
-        print(f"  [{icon}] {comp_name:15s} {status}")
+    for name in COMPONENTS:
+        files = [rel for _, rel in _component_files(name)]
+        present = sum((target / rel).exists() for rel in files)
+        icon = "+" if present == len(files) else ("~" if present else "-")
+        print(f"  [{icon}] {name:15s} {'complete' if present == len(files) else f'{present}/{len(files)}'}")
 
-    # Check hooks.json
-    hooks_path = target / "hooks" / "hooks.json"
-    print(f"  [{'+'if hooks_path.exists() else '-'}] {'hooks.json':15s}")
-
-    # Check CLAUDE.md
+    registered = [
+        c for entries in _read_json(target / SETTINGS).get("hooks", {}).values() for c in _hook_commands(entries)
+    ]
+    hooks = sum(c in registered for c in manifest["hooks"])
+    servers = [n for n in manifest["mcp"] if n in _read_json(target / MCP_FILE).get("mcpServers", {})]
     claude_md = target / "CLAUDE.md"
-    has_harness = False
-    if claude_md.exists():
-        has_harness = "Cyber Claude Harness" in claude_md.read_text()
-    print(f"  [{'+'if has_harness else ('~' if claude_md.exists() else '-')}] {'CLAUDE.md':15s} {'(harness section present)' if has_harness else ''}")
+    section = claude_md.exists() and any(
+        t in claude_md.read_text() for t in ("Cyber Claude Harness", "Cyber Claude Agents")
+    )
+    print(f"  [{'+' if hooks else '-'}] {'hooks':15s} {hooks} registered in {SETTINGS}")
+    print(f"  [{'+' if servers else '-'}] {'MCP servers':15s} {', '.join(servers) or 'none'} in {MCP_FILE}")
+    print(f"  [{'+' if section else '-'}] CLAUDE.md")
+    print(f"  [{'+' if (target / 'vault' / 'threat-data').exists() else '-'}] vault/threat-data")
 
-    # Check vault
-    vault = target / "vault" / "threat-data"
-    print(f"  [{'+'if vault.exists() else '-'}] {'vault/threat-data':15s}")
 
-
-def cmd_uninstall(args):
-    """Remove harness components from a target project."""
-    target = Path(args.target).resolve()
-
-    if not target.exists():
-        print(f"Error: directory does not exist: {target}")
-        sys.exit(1)
-
+def cmd_uninstall(args: argparse.Namespace) -> None:
+    """Remove what the installer added. Files the user made or changed stay."""
+    target = _target(args)
+    _not_the_harness_itself(target)
     print(f"\nUninstalling Cyber Claude Harness from {target}\n")
 
+    manifest = _load_manifest(target)
+    if not (target / MANIFEST).exists():
+        manifest["files"] = _legacy_files(target)
+        print("No install record found (older version): removing only files that are unchanged.")
+    settings = _read_json(target / SETTINGS)
+    config = _read_json(target / MCP_FILE)
+
     removed = 0
-    for comp_name, comp in COMPONENTS.items():
-        for filename in comp["files"]:
-            filepath = target / comp["source"] / filename
-            if filepath.exists():
-                filepath.unlink()
-                log(f"Removed {comp['source']}/{filename}", "ok")
-                removed += 1
+    for rel, sha in manifest["files"].items():
+        path = target / rel
+        if not path.is_file():
+            continue
+        if _digest(path) != sha:
+            log(f"{rel}: has your changes, kept", "skip")
+            continue
+        _remove(target, rel)
+        removed += 1
 
-    # Remove empty component directories (but not if they have other files)
-    for comp_name, comp in COMPONENTS.items():
-        comp_dir = target / comp["source"]
-        if comp_dir.exists() and not any(comp_dir.iterdir()):
-            comp_dir.rmdir()
-            log(f"Removed empty directory {comp['source']}/", "ok")
+    if manifest["hooks"] and settings:
+        _write_or_remove(target, SETTINGS, _without_hooks(settings, manifest["hooks"]))
+        log(f"{SETTINGS}: hooks removed", "ok")
+    if manifest["mcp"] and config:
+        servers = {n: e for n, e in config.get("mcpServers", {}).items() if manifest["mcp"].get(n) != e}
+        rest = {k: v for k, v in config.items() if k != "mcpServers"}
+        _write_or_remove(target, MCP_FILE, {**rest, "mcpServers": servers} if servers else rest)
+        log(f"{MCP_FILE}: servers removed", "ok")
+    claude_md = target / "CLAUDE.md"
+    if manifest["claude_md_section"] and claude_md.exists():
+        text = claude_md.read_text()
+        if manifest["claude_md_section"] in text:
+            claude_md.write_text(text.replace(manifest["claude_md_section"], ""))
+            log("CLAUDE.md: harness section removed", "ok")
+        else:
+            log("CLAUDE.md: the harness section has your changes, kept", "skip")
+    (target / MANIFEST).unlink(missing_ok=True)
 
-    print(f"\nRemoved {removed} files.")
-    print("Note: CLAUDE.md and hooks.json were not modified. Edit manually if needed.")
+    print(f"\nRemoved {removed} files. The vault/ folder and its data were kept.")
+    for backup in sorted(target.rglob(f"*{BACKUP_SUFFIX}")):
+        print(f"Your earlier version is still here: {backup.relative_to(target)}")
+
+
+def _write_or_remove(target: Path, rel: str, data: dict[str, Any]) -> None:
+    if data:
+        _write_json(target / rel, data)
+    else:
+        _remove(target, rel)
 
 
 def main():

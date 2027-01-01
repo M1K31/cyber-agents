@@ -1,3 +1,8 @@
+---
+name: macos-tooling
+description: Security assessment tools on macOS and general Linux systems
+---
+
 # Skill: macOS / Linux Tooling
 
 > Best practices for running security assessment tools on macOS and general Linux environments, focusing on Homebrew-installable and open-source alternatives, with LLM output processing patterns.
