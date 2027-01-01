@@ -20,6 +20,8 @@ from .syslog_parser import dns_rebind_name
 
 logger = logging.getLogger(__name__)
 
+REALERT_AFTER = timedelta(hours=24)
+
 
 # ── Escalation Logic ────────────────────────────────────────────────
 
@@ -103,7 +105,15 @@ class BruteForceDetector:
         self._failures: dict[str, list[datetime]] = {}
         self._total_failures: dict[str, int] = {}
         self._since_success: dict[str, int] = {}
-        self._alerted: set[str] = set()
+        self._alerted: dict[str, datetime] = {}
+
+    def _should_alert(self, key: str, now: datetime) -> bool:
+        """One alert per address and kind in REALERT_AFTER, so a returning attacker is reported again."""
+        last = self._alerted.get(key)
+        if last is not None and now - last < REALERT_AFTER:
+            return False
+        self._alerted[key] = now
+        return True
 
     def _prune(self, ip: str, now: datetime):
         cutoff = now - timedelta(seconds=self.window)
@@ -136,7 +146,7 @@ class BruteForceDetector:
             if self._since_success.pop(ip, 0) >= MIN_FAILURES_BEFORE_SUCCESS:
                 self._failures.pop(ip, None)
                 self._total_failures.pop(ip, None)
-                self._alerted.discard(ip)
+                self._alerted.pop(ip, None)
                 return self._threat(event, "brute_force_success", Severity.CRITICAL, timedelta(0))
             return None
 
@@ -153,13 +163,11 @@ class BruteForceDetector:
         total = self._total_failures[ip]
 
         # Burst detection: N failures within window
-        if burst_count >= self.max_failures and ip not in self._alerted:
-            self._alerted.add(ip)
+        if burst_count >= self.max_failures and self._should_alert(ip, now):
             return self._threat(event, "brute_force_burst", Severity.HIGH, self.auto_block_delay)
 
         # Slow brute force detection
-        if total >= self.slow_threshold and f"{ip}_slow" not in self._alerted:
-            self._alerted.add(f"{ip}_slow")
+        if total >= self.slow_threshold and self._should_alert(f"{ip}_slow", now):
             return self._threat(event, "brute_force_slow", Severity.HIGH, self.auto_block_delay)
 
         return None

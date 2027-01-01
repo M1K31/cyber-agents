@@ -40,6 +40,7 @@ except ImportError:  # pragma: no cover - optional when running UDP/API-only
     Observer = None  # type: ignore[assignment,misc]
 
 from .db import Database
+from .paths import asset_root
 from .detection import DetectionEngine
 from .honeypot import HoneypotManager
 from .models import ThreatEvent, ThreatStatus
@@ -414,6 +415,13 @@ def ensure_shared_secret() -> None:
         )
 
 
+def _limit(request: web.Request, default: int = 100, maximum: int = 500) -> int:
+    try:
+        return max(1, min(int(request.query.get("limit", default)), maximum))
+    except ValueError:
+        return default
+
+
 def _is_loopback_request(request: web.Request) -> bool:
     if request.headers.get("X-Forwarded-For"):
         return False
@@ -524,7 +532,24 @@ def create_api(
                 hint = "Restore the file named in the log from a backup, or move it away to enroll again."
             return web.json_response({"detail": f"{exc}. {hint}"}, status=503)
 
-    app = web.Application(middlewares=[report_unusable_store])
+    @web.middleware
+    async def reject_forged_browser_requests(request: web.Request, handler: Any) -> web.StreamResponse:
+        """No other website may change state here. Signed peers and curl send neither header."""
+        if request.method not in ("GET", "HEAD", "OPTIONS") and _is_cross_site_browser(request):
+            return web.json_response({"detail": "cross-site request refused"}, status=403)
+        return await handler(request)
+
+    async def add_security_headers(request: web.Request, response: web.StreamResponse) -> None:
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+            "object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        )
+
+    app = web.Application(middlewares=[reject_forged_browser_requests, report_unusable_store])
+    app.on_response_prepare.append(add_security_headers)
     nonce_store = NonceStore(ttl_seconds=600)
     policy_engine = pipeline.policy_engine
     engine = engine or DetectionEngine(db)
@@ -643,7 +668,7 @@ def create_api(
 
     async def get_threats(request: web.Request) -> web.Response:
         status_filter = request.query.get("status")
-        limit = int(request.query.get("limit", "100"))
+        limit = _limit(request)
         threats = db.get_threats(status=status_filter, limit=limit)
         return web.json_response([t.model_dump(mode="json") for t in threats])
 
@@ -686,11 +711,13 @@ def create_api(
         if not _is_loopback_request(request) and _authenticate_privileged(request, body) is None:
             return web.json_response({"status": "unauthorized"}, status=401)
         threat_id = int(request.match_info["id"])
+        if db.get_threat(threat_id) is None:
+            return web.json_response({"status": "not_found", "threat_id": threat_id}, status=404)
         db.update_threat_status(threat_id, ThreatStatus.resolved)
         return web.json_response({"status": "resolved", "threat_id": threat_id})
 
     async def get_profiles(request: web.Request) -> web.Response:
-        limit = int(request.query.get("limit", "100"))
+        limit = _limit(request)
         profiles = db.get_profiles(limit=limit)
         return web.json_response([p.model_dump(mode="json") for p in profiles])
 
@@ -730,7 +757,7 @@ def create_api(
         return web.json_response(_geoip_setting())
 
     async def get_honeypot_events(request: web.Request) -> web.Response:
-        limit = int(request.query.get("limit", "100"))
+        limit = _limit(request)
         events = db.get_honeypot_events(limit=limit)
         return web.json_response([e.model_dump(mode="json") for e in events])
 
@@ -1126,7 +1153,7 @@ def create_api(
         return web.FileResponse(asset, headers={"Content-Type": "font/woff2"})
 
     async def serve_dashboard_index(request: web.Request) -> web.StreamResponse:
-        dash_dir = Path(__file__).resolve().parent.parent / "dashboard"
+        dash_dir = asset_root() / "dashboard"
         return web.FileResponse(dash_dir / "index.html")
 
     async def post_analyze(request: web.Request) -> web.Response:
@@ -1253,15 +1280,15 @@ def create_api(
     app.router.add_get("/api/triage/runs", get_triage_runs)
     app.router.add_get("/api/triage/runs/{id}", get_triage_run_detail)
     app.router.add_get("/api/triage/runs/{id}/handoff", get_triage_run_handoff)
-    app.router.add_post("/api/threats/{id}/block", post_block_threat)
-    app.router.add_post("/api/threats/{id}/resolve", post_resolve_threat)
+    app.router.add_post(r"/api/threats/{id:\d+}/block", post_block_threat)
+    app.router.add_post(r"/api/threats/{id:\d+}/resolve", post_resolve_threat)
     app.router.add_get("/api/profiles", get_profiles)
     app.router.add_get("/api/settings/geoip", get_geoip_setting)
     app.router.add_post("/api/settings/geoip", post_geoip_setting)
     app.router.add_get("/api/honeypot/events", get_honeypot_events)
     app.router.add_get("/api/approvals", get_approvals)
-    app.router.add_post("/api/approvals/{id}/approve", post_approve)
-    app.router.add_post("/api/approvals/{id}/deny", post_deny)
+    app.router.add_post(r"/api/approvals/{id:\d+}/approve", post_approve)
+    app.router.add_post(r"/api/approvals/{id:\d+}/deny", post_deny)
     app.router.add_get("/api/blocked", get_blocked)
     app.router.add_post("/api/blocked/{id}/unblock", post_unblock)
     app.router.add_get("/api/policy/state", get_policy_state)
@@ -1289,7 +1316,7 @@ def create_api(
     app[COMMAND_RECEIVER] = command_receiver
     app.router.add_get("/ui/{name}", serve_ui_asset)
     app.router.add_get("/ui/fonts/{name}", serve_ui_font)
-    dash_dir = Path(__file__).resolve().parent.parent / "dashboard"
+    dash_dir = asset_root() / "dashboard"
 
     async def redirect_to_dashboard(request: web.Request) -> web.Response:
         raise web.HTTPFound("/dashboard/")
@@ -1456,7 +1483,7 @@ async def run_daemon():
         handler = SyslogFileHandler(engine, pipeline, loop, intake)
         handler.set_file(syslog_path)
         observer = Observer()
-        watch_dir = str(Path(syslog_path).parent)
+        watch_dir = os.path.realpath(Path(syslog_path).parent)
         observer.schedule(handler, watch_dir, recursive=False)
         try:
             observer.start()

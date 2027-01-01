@@ -136,8 +136,8 @@ async def block_ip(
     # iptables only holds IPv4 rules; an IPv6 address needs ip6tables or the
     # command simply fails and the address is never blocked.
     binary = "ip6tables" if ":" in ip else "iptables"
-    cmd_input = f"{binary} -I INPUT -s {q} -j DROP"
-    cmd_forward = f"{binary} -I FORWARD -s {q} -j DROP"
+    cmd_input = f"{binary} -C INPUT -s {q} -j DROP 2>/dev/null || {binary} -I INPUT -s {q} -j DROP"
+    cmd_forward = f"{binary} -C FORWARD -s {q} -j DROP 2>/dev/null || {binary} -I FORWARD -s {q} -j DROP"
 
     success_input, out1 = await _run_command(host, cmd_input, username, key_file, port)
     success_forward, out2 = await _run_command(host, cmd_forward, username, key_file, port)
