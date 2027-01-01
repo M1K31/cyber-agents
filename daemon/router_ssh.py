@@ -66,6 +66,10 @@ async def _ssh_connect(
     return await asyncio.wait_for(asyncssh.connect(**opts), timeout=float(connect_timeout) + 5.0)
 
 
+# Rules checked in one SSH command.
+RULES_PER_COMMAND = 50
+
+
 async def _run_command(
     host: str,
     command: str,
@@ -199,50 +203,30 @@ async def unblock_ip(
     return confirmed
 
 
-async def rule_present(
-    ip: str,
+async def missing_rules(
+    ips: list[str],
     host: str,
     username: str = "admin",
     key_file: Optional[str] = None,
     port: int = 22,
-) -> Optional[bool]:
-    """Whether the router holds both DROP rules for an IP; None when it could not tell."""
-    q = shlex.quote(ip)
-    binary = "ip6tables" if ":" in ip else "iptables"
-    command = "; ".join(
-        f"{binary} -C {chain} -s {q} -j DROP 2>/dev/null; echo {chain}=$?" for chain in ("INPUT", "FORWARD")
-    )
-    reached, output = await _run_command(host, command, username, key_file, port)
-    codes = dict(line.strip().split("=", 1) for line in output.splitlines() if "=" in line)
-    found = [codes.get(chain) for chain in ("INPUT", "FORWARD")]
-    if not reached or any(code not in ("0", "1") for code in found):
-        return None
-    return found == ["0", "0"]
-
-
-async def reapply_blocks(
-    blocked_ips: list[str],
-    host: str,
-    username: str = "admin",
-    key_file: Optional[str] = None,
-    port: int = 22,
-) -> int:
-    """Re-apply all block rules (e.g., after router reboot).
-
-    Args:
-        blocked_ips: List of IP addresses to block.
-        host: Router hostname or IP.
-        username: SSH username.
-        key_file: Path to SSH private key.
-        port: SSH port.
-
-    Returns:
-        Number of IPs successfully blocked.
-    """
-    success_count = 0
-    for ip in blocked_ips:
-        if await block_ip(ip, host, username, key_file, port):
-            success_count += 1
-
-    logger.info("Reapplied blocks: %d/%d successful on %s", success_count, len(blocked_ips), host)
-    return success_count
+) -> Optional[list[str]]:
+    """The addresses for which the router lacks a DROP rule; None when it could not tell."""
+    missing: list[str] = []
+    for start in range(0, len(ips), RULES_PER_COMMAND):
+        batch = ips[start : start + RULES_PER_COMMAND]
+        checks = []
+        for number, ip in enumerate(batch):
+            binary = "ip6tables" if ":" in ip else "iptables"
+            for chain in ("INPUT", "FORWARD"):
+                checks.append(
+                    f"{binary} -C {chain} -s {shlex.quote(ip)} -j DROP 2>/dev/null; echo {chain}{number}=$?"
+                )
+        reached, output = await _run_command(host, "; ".join(checks), username, key_file, port)
+        codes = dict(line.strip().split("=", 1) for line in output.splitlines() if "=" in line)
+        for number, ip in enumerate(batch):
+            found = [codes.get(f"{chain}{number}") for chain in ("INPUT", "FORWARD")]
+            if not reached or any(code not in ("0", "1") for code in found):
+                return None
+            if found != ["0", "0"]:
+                missing.append(ip)
+    return missing

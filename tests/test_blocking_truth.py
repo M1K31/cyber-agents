@@ -1,5 +1,6 @@
 """A block is reported as done only when the router enforces it, and approvals are carried out."""
 import asyncio
+import importlib.util
 import os
 import stat
 import subprocess
@@ -59,16 +60,12 @@ def router(monkeypatch):
             state.rules.discard(ip)
         return state.up
 
-    async def present(ip, *a):
-        return (ip in state.rules) if state.up else None
-
-    async def reapply(ips, *a):
-        return sum([await block(ip) for ip in ips])
+    async def missing(ips, *a):
+        return [ip for ip in ips if ip not in state.rules] if state.up else None
 
     monkeypatch.setattr(response, "block_ip", block)
     monkeypatch.setattr(response, "unblock_ip", unblock)
-    monkeypatch.setattr(response, "rule_present", present)
-    monkeypatch.setattr(response, "reapply_blocks", reapply)
+    monkeypatch.setattr(response, "missing_rules", missing)
     return state
 
 
@@ -155,10 +152,11 @@ def test_rules_lost_in_a_router_restart_come_back(db, router):
     assert router.rules == set()
 
     router.up = True
-    router.rules = {"203.0.113.9"}  # the newest block was added after the restart
-    pipeline._next_rule_check = 0
-    asyncio.run(pipeline._restore_lost_rules())
-    assert router.rules == {IP, "203.0.113.9"}
+    for left in ({"203.0.113.9"}, {IP}, set()):  # whichever one is still there, the others come back
+        router.rules = set(left)
+        pipeline._next_rule_check = 0
+        asyncio.run(pipeline._restore_lost_rules())
+        assert router.rules == {IP, "203.0.113.9"}
 
 
 def test_a_block_without_a_rollback_record_is_removed(db, router, monkeypatch):
@@ -184,9 +182,9 @@ def test_a_block_without_a_rollback_record_is_removed(db, router, monkeypatch):
 @pytest.mark.parametrize(
     "answer, expected",
     [
-        ((True, "INPUT=0\nFORWARD=0"), True),
-        ((True, "INPUT=0\nFORWARD=1"), False),
-        ((True, "INPUT=4\nFORWARD=4"), None),
+        ((True, "INPUT0=0\nFORWARD0=0"), []),
+        ((True, "INPUT0=0\nFORWARD0=1"), [IP]),
+        ((True, "INPUT0=4\nFORWARD0=4"), None),
         ((True, ""), None),
         ((False, "timeout"), None),
     ],
@@ -196,7 +194,7 @@ def test_rule_check_reads_the_router_answer(monkeypatch, answer, expected):
         return answer
 
     monkeypatch.setattr(router_ssh, "_run_command", run)
-    assert asyncio.run(router_ssh.rule_present(IP, "r")) is expected
+    assert asyncio.run(router_ssh.missing_rules([IP], "r")) == expected
 
 
 def test_database_is_private(eco_env):
@@ -261,3 +259,48 @@ def test_uninstall_does_not_run_text_in_a_path(tmp_path):
     assert uninstall(tmp_path, "--yes", CYBER_HARNESS_STATE_DIR=str(odd)).returncode == 0
     assert not odd.exists()
     assert not Path("hacked").exists()
+
+
+def test_a_sign_in_code_never_reaches_the_ai_provider(db, monkeypatch):
+    prompts = []
+
+    async def answer(prompt, *a, **k):
+        prompts.append(prompt)
+        return "ok", "m", "p"
+
+    monkeypatch.setattr("daemon.llm_backend.analyze", answer)
+    body = {"project": "x", "detail": "keep me", "step_up_token": "secret-token", "totp_code": "123456"}
+
+    async def scenario():
+        async with TestClient(TestServer(create_api(db, ResponsePipeline(db=db)))) as client:
+            return (await client.post("/api/analyze", json=body)).status
+
+    assert asyncio.run(scenario()) == 200
+    assert "keep me" in prompts[0]
+    assert "secret-token" not in prompts[0] and "123456" not in prompts[0]
+
+
+def test_severity_is_filtered_before_the_limit(db):
+    for severity in (Severity.CRITICAL, Severity.LOW, Severity.LOW):
+        db.insert_threat(ThreatEvent(timestamp=datetime.utcnow(), severity=severity))
+
+    async def scenario():
+        async with TestClient(TestServer(create_api(db, ResponsePipeline(db=db)))) as client:
+            return await (await client.get("/api/threats?status=open&severity=high,critical&limit=1")).json()
+
+    assert [t["severity"] for t in asyncio.run(scenario())] == ["CRITICAL"]
+
+
+def test_mcp_tools_tell_recorded_addresses_from_blocked_ones(db, monkeypatch):
+    path = Path(__file__).resolve().parent.parent / "mcp-servers"
+    monkeypatch.syspath_prepend(str(path))
+    spec = importlib.util.spec_from_file_location("aegissiem_server", path / "aegissiem-server.py")
+    server = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(server)
+    db.insert_blocked_ip(BlockedIP(ip=IP, router_name="192.0.2.1"))
+    db.insert_blocked_ip(BlockedIP(ip="203.0.113.10", router_name=response.UNMANAGED))
+    monkeypatch.setattr(server, "DB_PATH", Path(db.conn.execute("PRAGMA database_list").fetchone()["file"]))
+    status = server.handle_tool_call("get_status", {})
+    assert (status["blocked_ips"], status["recorded_only"]) == (1, 1)
+    enforced = {row["ip"]: row["enforced"] for row in server.handle_tool_call("get_blocked_ips", {})}
+    assert enforced == {IP: True, "203.0.113.10": False}

@@ -233,11 +233,18 @@ def _install_file(content: bytes, src: Path, target: Path, rel: str, manifest: d
     """Write one file. A file the user made or changed is kept, or backed up with --force."""
     dst = target / rel
     ours = manifest["files"]
+    if dst.exists() and rel not in ours and dst.read_bytes() == content:
+        log(f"{rel}: already there, stays yours", "ok")
+        return True
     if dst.exists() and dst.read_bytes() != content and _digest(dst) != ours.get(rel):
         if not force:
             log(f"{rel}: has your changes, kept (use --force to replace it)", "skip")
             return False
         backup = dst.with_name(dst.name + BACKUP_SUFFIX)
+        number = 1
+        while backup.exists() and backup.read_bytes() != dst.read_bytes():
+            number += 1
+            backup = dst.with_name(f"{dst.name}{BACKUP_SUFFIX}-{number}")
         if not backup.exists():
             shutil.copy2(dst, backup)
             log(f"{rel}: your version saved as {backup.name}", "ok")
@@ -512,7 +519,7 @@ def cmd_uninstall(args: argparse.Namespace) -> None:
     (target / MANIFEST).unlink(missing_ok=True)
 
     print(f"\nRemoved {removed} files. The vault/ folder and its data were kept.")
-    for backup in sorted(target.rglob(f"*{BACKUP_SUFFIX}")):
+    for backup in sorted(target.rglob(f"*{BACKUP_SUFFIX}*")):
         print(f"Your earlier version is still here: {backup.relative_to(target)}")
 
 

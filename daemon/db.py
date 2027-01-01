@@ -6,7 +6,7 @@ import json
 import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 from .models import (
     AUTO_BLOCK_DELAY,
@@ -250,16 +250,21 @@ class Database:
         row = self.conn.execute("SELECT * FROM threats WHERE id = ?", (threat_id,)).fetchone()
         return self._row_to_threat(row) if row else None
 
-    def get_threats(self, status: Optional[str] = None, limit: int = 100) -> list[ThreatEvent]:
+    def get_threats(
+        self, status: Optional[str] = None, limit: int = 100, severities: Sequence[str] = ()
+    ) -> list[ThreatEvent]:
+        """The newest threats, optionally only those with a status or one of some severities."""
+        conditions, values = [], []
         if status:
-            rows = self.conn.execute(
-                "SELECT * FROM threats WHERE status = ? ORDER BY id DESC LIMIT ?",
-                (status, limit),
-            ).fetchall()
-        else:
-            rows = self.conn.execute(
-                "SELECT * FROM threats ORDER BY id DESC LIMIT ?", (limit,)
-            ).fetchall()
+            conditions.append("status = ?")
+            values.append(status)
+        if severities:
+            conditions.append(f"severity IN ({', '.join('?' * len(severities))})")
+            values.extend(severities)
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        rows = self.conn.execute(
+            f"SELECT * FROM threats {where} ORDER BY id DESC LIMIT ?", (*values, limit)
+        ).fetchall()
         return [self._row_to_threat(r) for r in rows]
 
     def get_threats_aggregated(self) -> dict:

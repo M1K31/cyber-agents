@@ -11,6 +11,8 @@ from pathlib import Path
 STATE_DIR = Path(os.environ.get("CYBER_HARNESS_STATE_DIR") or Path.home() / ".aegissiem-daemon").expanduser()
 DB_PATH = STATE_DIR / "aegissiem.db"
 VAULT_PATH = Path(__file__).parent.parent / "vault" / "threat-data"
+# The router name of an address that is recorded but not blocked. Same as daemon/response.py.
+UNMANAGED = "unmanaged"
 
 def get_db():
     if not DB_PATH.exists():
@@ -43,7 +45,7 @@ def handle_tool_call(name, arguments):
             rows = db.execute(
                 "SELECT * FROM blocked_ips WHERE unblocked_at IS NULL ORDER BY blocked_at DESC"
             ).fetchall()
-            return [dict(r) for r in rows]
+            return [{**dict(r), "enforced": r["router_name"] != UNMANAGED} for r in rows]
 
         elif name == "get_profiles":
             limit = arguments.get("limit", 50)
@@ -83,7 +85,11 @@ def handle_tool_call(name, arguments):
 
         elif name == "get_status":
             open_threats = db.execute("SELECT COUNT(*) FROM threats WHERE status = 'open'").fetchone()[0]
-            blocked_count = db.execute("SELECT COUNT(*) FROM blocked_ips WHERE unblocked_at IS NULL").fetchone()[0]
+            blocked_count, recorded_only = db.execute(
+                "SELECT COALESCE(SUM(router_name != ?), 0), COALESCE(SUM(router_name = ?), 0)"
+                " FROM blocked_ips WHERE unblocked_at IS NULL",
+                (UNMANAGED, UNMANAGED),
+            ).fetchone()
             profile_count = db.execute("SELECT COUNT(*) FROM attacker_profiles WHERE escalation_level >= 1").fetchone()[0]
             honeypot_24h = db.execute(
                 "SELECT COUNT(*) FROM honeypot_events WHERE timestamp >= datetime('now', '-1 day')"
@@ -92,6 +98,7 @@ def handle_tool_call(name, arguments):
             return {
                 "open_threats": open_threats,
                 "blocked_ips": blocked_count,
+                "recorded_only": recorded_only,
                 "active_profiles": profile_count,
                 "honeypot_events_24h": honeypot_24h,
                 "pending_approvals": pending_approvals,

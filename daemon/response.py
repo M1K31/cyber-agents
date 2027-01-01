@@ -26,7 +26,7 @@ from .models import (
 )
 from .notifications import notify
 from .recon import run_recon
-from .router_ssh import block_ip, reapply_blocks, rule_present, unblock_ip
+from .router_ssh import block_ip, missing_rules, unblock_ip
 
 logger = logging.getLogger(__name__)
 
@@ -241,7 +241,6 @@ class ResponsePipeline:
         # revert for any other threat must not lift that block.
         self._block_owner: dict[str, int] = {}
         self._next_rule_check = 0.0
-        self._rules_incomplete = False
         # Serialises honeypot deployment and teardown.
         self._honeypot_lock = asyncio.Lock()
         # Strong references to fire-and-forget tasks (the loop holds weak ones).
@@ -708,23 +707,22 @@ class ResponsePipeline:
         self._next_rule_check = time.monotonic() + RULE_CHECK_SECONDS
 
         def wanted() -> list[str]:
-            # Oldest first: a block added after the restart says nothing about the others.
             return list(dict.fromkeys(
-                b.ip for b in reversed(self.db.get_blocked_ips())
+                b.ip for b in self.db.get_blocked_ips()
                 if b.router_name != UNMANAGED and b.ip not in self._pending_reverts
             ))
 
         router = (self.router_host, self.router_user, self.router_key)
-        ips = wanted()
-        if not ips or (not self._rules_incomplete and await rule_present(ips[0], *router) is not False):
+        missing = await missing_rules(wanted(), *router)
+        if not missing:
             return
-        logger.warning("The router no longer holds all block rules; restoring them")
-        self._rules_incomplete = True
-        async with self._containment_lock:
-            ips = wanted()
-            # Bounded, so a stuck router can't hold up new blocks. The rest follows next time.
-            restored = await asyncio.wait_for(reapply_blocks(ips, *router), timeout=60)
-        self._rules_incomplete = restored < len(ips)
+        logger.warning("The router no longer holds %d block rule(s); restoring them", len(missing))
+        for ip in missing:
+            # One address at a time, so that a new block or an unblock never waits for the whole list.
+            async with self._containment_lock:
+                if ip in wanted() and not await block_ip(ip, *router):
+                    logger.error("The router did not take the rule for %s; trying again later", ip)
+                    return
 
     async def unblock(self, ip: str, *, db_ip: Optional[str] = None) -> bool:
         """Unblock an IP address; True only once the unblock is real.

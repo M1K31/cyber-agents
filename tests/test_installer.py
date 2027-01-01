@@ -11,16 +11,16 @@ from installer import cli
 REPO = Path(__file__).resolve().parent.parent
 
 
-def run(monkeypatch, *args):
+def run(monkeypatch: pytest.MonkeyPatch, *args: str | Path) -> None:
     monkeypatch.setattr(sys, "argv", ["cyber-harness", *map(str, args)])
     cli.main()
 
 
-def tree(root):
+def tree(root: Path) -> dict[str, bytes]:
     return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
-def test_every_shipped_file_is_listed():
+def test_every_shipped_file_is_listed() -> None:
     for name, comp in cli.COMPONENTS.items():
         for src, _ in cli._component_files(name):
             assert src.is_file(), f"{src} is listed but missing"
@@ -34,7 +34,7 @@ def test_every_shipped_file_is_listed():
         assert shipped == set(cli.COMPONENTS[name]["files"])
 
 
-def test_install_uses_the_places_claude_code_reads(tmp_path, monkeypatch):
+def test_install_uses_the_places_claude_code_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     run(monkeypatch, "install", tmp_path)
     assert (tmp_path / ".claude/agents/log-analyst.md").exists()
     assert (tmp_path / ".claude/commands/scan.md").exists()
@@ -48,7 +48,7 @@ def test_install_uses_the_places_claude_code_reads(tmp_path, monkeypatch):
     assert set(json.loads((tmp_path / ".mcp.json").read_text())["mcpServers"]) == {"aegissiem", "ecosystem"}
 
 
-def test_installed_scope_hook_blocks_an_out_of_scope_target(tmp_path, monkeypatch):
+def test_installed_scope_hook_blocks_an_out_of_scope_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     run(monkeypatch, "install", tmp_path)
     settings = json.loads((tmp_path / ".claude/settings.json").read_text())
     command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
@@ -64,7 +64,7 @@ def test_installed_scope_hook_blocks_an_out_of_scope_target(tmp_path, monkeypatc
     assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
-def test_install_then_uninstall_gives_back_the_same_project(tmp_path, monkeypatch):
+def test_install_then_uninstall_gives_back_the_same_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / ".claude/agents").mkdir(parents=True)
     (tmp_path / ".claude/agents/mine.md").write_text("mine")
     (tmp_path / ".claude/agents/threat-hunter.md").write_text("my own hunter")
@@ -88,7 +88,7 @@ def test_install_then_uninstall_gives_back_the_same_project(tmp_path, monkeypatc
     assert tree(tmp_path) == before
 
 
-def test_uninstall_keeps_changed_files_and_collected_data(tmp_path, monkeypatch):
+def test_uninstall_keeps_changed_files_and_collected_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     run(monkeypatch, "install", tmp_path)
     (tmp_path / "scripts/authorized_scope.json").write_text('{"mine": true}')
     (tmp_path / "vault/iocs.csv").write_text("data")
@@ -96,7 +96,7 @@ def test_uninstall_keeps_changed_files_and_collected_data(tmp_path, monkeypatch)
     assert set(tree(tmp_path)) == {"scripts/authorized_scope.json", "vault/iocs.csv"}
 
 
-def test_force_saves_the_users_version(tmp_path, monkeypatch):
+def test_force_saves_the_users_version(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / "CLAUDE.md").write_text("# My project\n")
     run(monkeypatch, "install", tmp_path, "--force")
     run(monkeypatch, "install", tmp_path, "--force")
@@ -104,7 +104,27 @@ def test_force_saves_the_users_version(tmp_path, monkeypatch):
     assert tree(tmp_path) == {"CLAUDE.md.before-cyber-harness": b"# My project\n"}
 
 
-def test_unreadable_settings_stop_the_install_before_it_writes(tmp_path, monkeypatch):
+def test_every_version_replaced_by_force_is_saved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    rule = tmp_path / "rules/opsec.md"
+    rule.parent.mkdir()
+    for text in ("first", "second"):
+        rule.write_text(text)
+        run(monkeypatch, "install", tmp_path, "--force")
+    saved = {p.name: p.read_text() for p in rule.parent.glob("opsec.md.*")}
+    assert saved == {"opsec.md.before-cyber-harness": "first", "opsec.md.before-cyber-harness-2": "second"}
+
+
+def test_an_identical_file_from_before_stays_the_users(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "rules").mkdir()
+    (tmp_path / "rules/opsec.md").write_bytes((REPO / "rules/opsec.md").read_bytes())
+    monkeypatch.setattr(cli, "_legacy_files", lambda target: {})
+    before = tree(tmp_path)
+    run(monkeypatch, "install", tmp_path)
+    run(monkeypatch, "uninstall", tmp_path)
+    assert tree(tmp_path) == before
+
+
+def test_unreadable_settings_stop_the_install_before_it_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / ".claude").mkdir()
     (tmp_path / ".claude/settings.json").write_text("{ broken")
     with pytest.raises(SystemExit):
@@ -112,7 +132,7 @@ def test_unreadable_settings_stop_the_install_before_it_writes(tmp_path, monkeyp
     assert set(tree(tmp_path)) == {".claude/settings.json"}
 
 
-def test_older_install_is_moved_or_removed(tmp_path, monkeypatch):
+def test_older_install_is_moved_or_removed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     content = b"old shipped file"
     monkeypatch.setattr(
         cli, "_legacy_files", lambda t: {"agents/log-analyst.md": cli._digest(t / "agents/log-analyst.md")}
@@ -125,6 +145,6 @@ def test_older_install_is_moved_or_removed(tmp_path, monkeypatch):
     assert (tmp_path / "agents/mine.md").exists()
 
 
-def test_harness_folder_is_refused(monkeypatch):
+def test_harness_folder_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(SystemExit):
         run(monkeypatch, "uninstall", cli.HARNESS_ROOT)

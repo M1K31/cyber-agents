@@ -59,6 +59,8 @@ NO_ROUTER = "No router is set up, so the address is only recorded. Nothing was b
 # Same limit as for a signed request. The Hub stops retrying well before this.
 MAX_EVENT_AGE_SECONDS = 300
 MAX_PROMPT_CHARS = 60_000
+# Parts of a request that prove who sends it. They never go into a prompt.
+SIGN_IN_FIELDS = ("step_up_token", "step_up_credential", "totp_code", "operator_id")
 
 
 def load_config(path: Path = CONFIG_PATH) -> dict:
@@ -702,7 +704,8 @@ def create_api(
     async def get_threats(request: web.Request) -> web.Response:
         status_filter = request.query.get("status")
         limit = _limit(request)
-        threats = db.get_threats(status=status_filter, limit=limit)
+        severities = [s for s in request.query.get("severity", "").upper().split(",") if s]
+        threats = db.get_threats(status=status_filter, limit=limit, severities=severities)
         return web.json_response([t.model_dump(mode="json") for t in threats])
 
     async def post_block_threat(request: web.Request) -> web.Response:
@@ -1216,7 +1219,7 @@ def create_api(
         if not prompt:
             capability = body.get("capability", "threat_analysis")
             project = body.get("project", "")
-            context_data = {k: v for k, v in body.items() if k not in ("project", "capability")}
+            context_data = {k: v for k, v in body.items() if k not in ("project", "capability", *SIGN_IN_FIELDS)}
             prompt = (
                 f"You are a security analyst. Perform {capability} "
                 f"for project '{project}'.\n\nContext:\n{json.dumps(context_data, indent=2)}"
