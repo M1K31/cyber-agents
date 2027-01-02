@@ -6,7 +6,7 @@ import json
 import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 from .models import (
     AUTO_BLOCK_DELAY,
@@ -21,8 +21,9 @@ from .models import (
     ThreatStatus,
     utc_now,
 )
+from .paths import state_dir
 
-DEFAULT_DB_PATH = Path.home() / ".aegissiem-daemon" / "aegissiem.db"
+DEFAULT_DB_PATH = state_dir() / "aegissiem.db"
 LOG_RING_SIZE = 10_000
 
 
@@ -32,6 +33,11 @@ class Database:
     def __init__(self, db_path: Path | str = DEFAULT_DB_PATH):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        # It holds passwords typed into honeypots: for this user only. SQLite gives
+        # the files it creates beside the database the same permissions.
+        self.db_path.touch(mode=0o600)
+        for path in (self.db_path, *self.db_path.parent.glob(f"{self.db_path.name}-*")):
+            path.chmod(0o600)
         self.conn = sqlite3.connect(str(self.db_path))
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
@@ -45,6 +51,10 @@ class Database:
         compared it with UTC, so an address could be blocked hours too early. Alerts
         that are still open get the full delay from now.
         """
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(approvals)")}
+        if "threat_id" not in columns:
+            with self.conn:
+                self.conn.execute("ALTER TABLE approvals ADD COLUMN threat_id INTEGER")
         if self._schema_version() >= 1:
             return
         with self.conn:
@@ -240,16 +250,21 @@ class Database:
         row = self.conn.execute("SELECT * FROM threats WHERE id = ?", (threat_id,)).fetchone()
         return self._row_to_threat(row) if row else None
 
-    def get_threats(self, status: Optional[str] = None, limit: int = 100) -> list[ThreatEvent]:
+    def get_threats(
+        self, status: Optional[str] = None, limit: int = 100, severities: Sequence[str] = ()
+    ) -> list[ThreatEvent]:
+        """The newest threats, optionally only those with a status or one of some severities."""
+        conditions, values = [], []
         if status:
-            rows = self.conn.execute(
-                "SELECT * FROM threats WHERE status = ? ORDER BY id DESC LIMIT ?",
-                (status, limit),
-            ).fetchall()
-        else:
-            rows = self.conn.execute(
-                "SELECT * FROM threats ORDER BY id DESC LIMIT ?", (limit,)
-            ).fetchall()
+            conditions.append("status = ?")
+            values.append(status)
+        if severities:
+            conditions.append(f"severity IN ({', '.join('?' * len(severities))})")
+            values.extend(severities)
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        rows = self.conn.execute(
+            f"SELECT * FROM threats {where} ORDER BY id DESC LIMIT ?", (*values, limit)
+        ).fetchall()
         return [self._row_to_threat(r) for r in rows]
 
     def get_threats_aggregated(self) -> dict:
@@ -361,6 +376,22 @@ class Database:
         self.conn.execute(
             "UPDATE blocked_ips SET unblocked_at = ? WHERE ip = ? AND unblocked_at IS NULL",
             (datetime.utcnow().isoformat(), ip),
+        )
+        self.conn.commit()
+
+    def approve_block(self, ip: str, router_name: str) -> bool:
+        """Mark the active block of ``ip`` on this router as approved. False when there is none."""
+        cur = self.conn.execute(
+            "UPDATE blocked_ips SET blocked_by = 'approval' WHERE ip = ? AND router_name = ? AND unblocked_at IS NULL",
+            (ip, router_name),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def move_block(self, ip: str, router_name: str) -> None:
+        """Record that the active block of ``ip`` is now on this router. Who approved it stays as it is."""
+        self.conn.execute(
+            "UPDATE blocked_ips SET router_name = ? WHERE ip = ? AND unblocked_at IS NULL", (router_name, ip)
         )
         self.conn.commit()
 
@@ -558,8 +589,8 @@ class Database:
 
     def insert_approval(self, approval: Approval) -> int:
         cur = self.conn.execute(
-            """INSERT INTO approvals (profile_id, action, status, summary, created_at, resolved_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO approvals (profile_id, action, status, summary, created_at, resolved_at, threat_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (
                 approval.profile_id,
                 approval.action,
@@ -567,6 +598,7 @@ class Database:
                 approval.summary,
                 approval.created_at.isoformat(),
                 approval.resolved_at.isoformat() if approval.resolved_at else None,
+                approval.threat_id,
             ),
         )
         self.conn.commit()
@@ -598,6 +630,7 @@ class Database:
             summary=row["summary"],
             created_at=datetime.fromisoformat(row["created_at"]),
             resolved_at=datetime.fromisoformat(row["resolved_at"]) if row["resolved_at"] else None,
+            threat_id=row["threat_id"],
         )
 
     # ── WP5 Triage Runs & Forensic Profiles ─────────────────────────

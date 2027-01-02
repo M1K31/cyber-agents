@@ -138,12 +138,17 @@ def test_router_block_uses_ip6tables_for_ipv6(monkeypatch):
     calls: list[str] = []
     monkeypatch.setattr(router_ssh, "_run_command", _fake_run("", calls=calls))
     assert asyncio.run(router_ssh.block_ip("2001:db8::1", "r", "u", "k")) is True
-    assert len(calls) == 2
-    assert all(c.startswith("ip6tables -I ") for c in calls)
+    assert calls == [
+        f"ip6tables -C {chain} -s 2001:db8::1 -j DROP 2>/dev/null || ip6tables -I {chain} -s 2001:db8::1 -j DROP"
+        for chain in ("INPUT", "FORWARD")
+    ]
 
     calls.clear()
     assert asyncio.run(router_ssh.block_ip("198.51.100.42", "r", "u", "k")) is True
-    assert all(c.startswith("iptables -I ") for c in calls)
+    assert calls == [
+        f"iptables -C {chain} -s 198.51.100.42 -j DROP 2>/dev/null || iptables -I {chain} -s 198.51.100.42 -j DROP"
+        for chain in ("INPUT", "FORWARD")
+    ]
 
 
 def _stub_iptables(tmp_path, monkeypatch, *, rules: int, locked: bool = False):

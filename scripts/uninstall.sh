@@ -41,7 +41,7 @@ LOG_DIR="$HOME/Library/Logs/CyberHarness"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 
 KEEP_DATA=false; DRY=false
-NONINTERACTIVE="${CYBER_HARNESS_NONINTERACTIVE:-${CI:-}}"
+NONINTERACTIVE="${CYBER_HARNESS_NONINTERACTIVE:-}"
 for a in "$@"; do
     case "$a" in
         --keep-data)                KEEP_DATA=true ;;
@@ -51,7 +51,21 @@ for a in "$@"; do
         *) echo "Unknown option: $a"; exit 1 ;;
     esac
 done
-run() { if $DRY; then echo "[dry-run] $*"; else eval "$*"; fi; }
+run() { if $DRY; then echo "[dry-run] $*"; else "$@"; fi; }
+
+# Delete a folder whose path may come from the environment.
+remove_tree() {
+    local path="${1%/}"
+    case "$path" in
+        "" | . | .. | "${HOME%/}" | */.. | */../* | */.) echo "Refusing to delete '$1'" >&2; exit 1 ;;
+        /*/*) ;;
+        *) echo "Refusing to delete '$1': not a full path inside another folder" >&2; exit 1 ;;
+    esac
+    case "${HOME%/}/" in
+        "$path"/*) echo "Refusing to delete '$1': your home folder is inside it" >&2; exit 1 ;;
+    esac
+    run rm -rf -- "$path"
+}
 
 if $KEEP_DATA; then
     echo "==> Uninstalling cyber-harness — keeping user data ($STATE_DIR)."
@@ -63,41 +77,42 @@ else
     fi
 fi
 
-# Stray process (manual runs, not managed by launchd)
-echo "==> Stopping any stray daemon.aegissiem_daemon process..."
-run "pkill -f 'daemon\.aegissiem_daemon' 2>/dev/null || true"
-
-# macOS LaunchAgent
+# macOS LaunchAgent. First, because it restarts a daemon that is merely stopped.
 if [[ -f "$PLIST" ]]; then
     echo "==> Removing LaunchAgent..."
-    run "launchctl bootout gui/\$(id -u)/$LABEL 2>/dev/null || launchctl unload -w \"$PLIST\" 2>/dev/null || true"
-    run "rm -f \"$PLIST\""
+    run launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null \
+        || run launchctl unload -w "$PLIST" 2>/dev/null || true
+    run rm -f -- "$PLIST"
 fi
+
+# Stray process (manual runs, not managed by launchd)
+echo "==> Stopping any stray daemon.aegissiem_daemon process..."
+run pkill -f 'daemon\.aegissiem_daemon' 2>/dev/null || true
 
 # Internal-disk runtime
 if [[ -d "$PREFIX" ]]; then
     echo "==> Removing internal runtime at $PREFIX..."
-    run "rm -rf \"$PREFIX\""
+    remove_tree "$PREFIX"
 fi
 
 # Logs
 if [[ -d "$LOG_DIR" ]]; then
     echo "==> Removing logs at $LOG_DIR..."
-    run "rm -rf \"$LOG_DIR\""
+    remove_tree "$LOG_DIR"
 fi
 
 if $KEEP_DATA; then
     echo "==> Kept user data in $STATE_DIR."
 else
     echo "==> Deleting user state $STATE_DIR..."
-    run "rm -rf \"$STATE_DIR\""
+    remove_tree "$STATE_DIR"
 fi
 
 # Legacy unused dir cleanup — safe in both modes: bare rmdir only removes it
 # if it's empty, and it never held real data (the daemon never wrote there).
 if [[ -d "$LEGACY_STATE_DIR" ]]; then
     echo "==> Removing unused legacy dir $LEGACY_STATE_DIR (if empty)..."
-    run "rmdir \"$LEGACY_STATE_DIR\" 2>/dev/null || true"
+    run rmdir "$LEGACY_STATE_DIR" 2>/dev/null || true
 fi
 
 echo "==> cyber-harness uninstalled. Reinstall with: ./scripts/install-local.sh"

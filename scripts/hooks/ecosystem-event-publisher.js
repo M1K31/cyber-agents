@@ -5,87 +5,52 @@
  * Ecosystem Event Publisher Hook
  * Event: PostToolUse (Bash)
  *
- * Detects SSH iptables commands and threat status changes,
- * then publishes corresponding events to the ecosystem registry.
+ * When a command blocks or unblocks an address with iptables, tells the
+ * ecosystem Hub. The Hub accepts signed events only, so the message goes
+ * through the harness's own Python module, which holds the signing code.
  */
 
-const http = require('http');
+const fs = require('fs');
+const net = require('net');
+const os = require('os');
+const path = require('path');
+const { spawnSync } = require('child_process');
+const { readInput } = require('./lib/project-dir');
 
-const REGISTRY_URL = 'http://localhost:8500';
+const INSTALLED = path.join(
+  process.env.CYBER_HARNESS_PREFIX || path.join(os.homedir(), '.local', 'share', 'cyber-harness'), 'venv', 'bin', 'python'
+);
+const PYTHON = process.env.CYBER_HARNESS_PYTHON || (fs.existsSync(INSTALLED) ? INSTALLED : 'python3');
 
-function publishEvent(eventType, data) {
-    const payload = JSON.stringify({
-        event_type: eventType,
-        source: 'aegissiem_daemon',
-        data: data,
-    });
+// From a checkout the module is run in place; otherwise the installed package has it.
+const CHECKOUT = path.resolve(__dirname, '..', '..');
+const RUN_IN = fs.existsSync(path.join(CHECKOUT, 'daemon', 'publish_event.py')) ? CHECKOUT : os.homedir();
 
-    const url = new URL(`${REGISTRY_URL}/events/publish`);
-    const options = {
-        hostname: url.hostname,
-        port: url.port,
-        path: url.pathname,
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            'Content-Length': Buffer.byteLength(payload),
-        },
-        timeout: 5000,
-    };
-
-    return new Promise((resolve) => {
-        const req = http.request(options, (res) => {
-            resolve(res.statusCode === 200);
-        });
-        req.on('error', () => resolve(false));
-        req.on('timeout', () => { req.destroy(); resolve(false); });
-        req.write(payload);
-        req.end();
-    });
-}
+const EVENTS = [
+  { type: 'security.threat_blocked', action: 'block', flag: '-I' },
+  { type: 'security.threat_unblocked', action: 'unblock', flag: '-D' },
+];
 
 async function main() {
-    let input = '';
-    for await (const chunk of process.stdin) {
-        input += chunk;
-    }
+  const input = (await readInput()) || {};
+  const command = String((input.tool_input && input.tool_input.command) || '');
 
-    let toolResult;
-    try {
-        toolResult = JSON.parse(input);
-    } catch {
-        process.exit(0);
-    }
+  for (const { type, action, flag } of EVENTS) {
+    const match = command.match(new RegExp(`ip6?tables\\s+${flag}\\s+INPUT\\s+-s\\s+(\\S+)\\s+-j\\s+DROP`));
+    const ip = match && match[1].replace(/^['"]|['"]$/g, '');
+    if (!ip || !net.isIP(ip)) continue;
 
-    const command = toolResult?.tool_input?.command || '';
-    const output = toolResult?.tool_result || '';
-
-    // Detect iptables block command
-    const blockMatch = command.match(/iptables\s+-I\s+INPUT\s+-s\s+(\d+\.\d+\.\d+\.\d+)\s+-j\s+DROP/);
-    if (blockMatch) {
-        const ip = blockMatch[1];
-        await publishEvent('security.threat_blocked', {
-            ip: ip,
-            action: 'block',
-            method: 'ssh_iptables',
-            timestamp: new Date().toISOString(),
-        });
-        process.stderr.write(`[ecosystem] Published security.threat_blocked for ${ip}\n`);
-    }
-
-    // Detect iptables unblock command
-    const unblockMatch = command.match(/iptables\s+-D\s+INPUT\s+-s\s+(\d+\.\d+\.\d+\.\d+)\s+-j\s+DROP/);
-    if (unblockMatch) {
-        const ip = unblockMatch[1];
-        await publishEvent('security.threat_unblocked', {
-            ip: ip,
-            action: 'unblock',
-            timestamp: new Date().toISOString(),
-        });
-        process.stderr.write(`[ecosystem] Published security.threat_unblocked for ${ip}\n`);
-    }
-
-    process.exit(0);
+    const result = spawnSync(PYTHON, ['-m', 'daemon.publish_event', type], {
+      cwd: RUN_IN,
+      input: JSON.stringify({ ip, action, method: 'ssh_iptables' }),
+      encoding: 'utf-8',
+      timeout: 8000,
+    });
+    const problem = result.error ? result.error.message : (result.stderr || '').trim().split('\n').pop();
+    process.stderr.write(result.status === 0
+      ? `[ecosystem] Published ${type} for ${ip}\n`
+      : `[ecosystem] ${type} for ${ip} was NOT published: ${problem}\n`);
+  }
 }
 
-main().catch(() => process.exit(0));
+main().catch((err) => process.stderr.write(`[ecosystem] ${err.message}\n`));

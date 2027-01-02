@@ -13,7 +13,7 @@
 | Python | 3.10+ | AegisSIEM daemon, MCP servers |
 | Ollama | Latest | Local `qwen2.5-coder` inference for log analysis |
 | Nmap | 7.80+ | Network scanning (`/scan` command) |
-| YARA | 4.0+ | Rule testing (`skills/yara-rule-creation.md`) |
+| YARA | 4.0+ | Rule testing (`skills/yara-rule-creation/SKILL.md`) |
 | Git | Any | Repository management |
 
 ### Optional Tools
@@ -357,7 +357,7 @@ echo '{"tool_name":"Bash","tool_input":{"command":"ls"}}' \
    → Academic analysis with citations, no active tools
 
 3. "Write a YARA rule to detect the XZ backdoor"
-   → Following skills/yara-rule-creation.md patterns
+   → Following skills/yara-rule-creation/SKILL.md patterns
 
 4. "Check if any of our systems run affected versions"
    → Agent queries Shodan MCP for passive recon

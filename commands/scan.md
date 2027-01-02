@@ -1,3 +1,7 @@
+---
+description: Scan an authorized network target with Nmap and summarize the results
+---
+
 # /scan — Network Reconnaissance Command
 
 > Slash command for executing network scans, parsing results, and producing actionable intelligence.

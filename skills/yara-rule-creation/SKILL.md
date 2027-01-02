@@ -1,3 +1,8 @@
+---
+name: yara-rule-creation
+description: Writing accurate and fast YARA rules for malware detection and threat hunting
+---
+
 # Skill: YARA Rule Creation
 
 > Guide to writing robust, performant YARA rules for malware detection, threat hunting, and artifact classification.

@@ -1,3 +1,8 @@
+---
+name: kali-linux-tooling
+description: Kali Linux penetration testing tools - usage, output parsing and workflows
+---
+
 # Skill: Kali Linux Tooling
 
 > Domain knowledge and workflow patterns for operating standard Kali Linux penetration testing suites and processing their raw output via LLM for actionable intelligence.

@@ -82,7 +82,7 @@ VALIDATION PROCEDURE:
 2. CHECK against the in-scope list:
    a. IP address → match against authorized CIDR ranges
    b. Domain → match against authorized domain patterns (supports wildcards)
-   c. URL → match against authorized URL prefixes
+   c. URL → match against authorized URL prefixes. If none names its host, use a or b
    d. Hostname → match against authorized host list
 3. CHECK against the out-of-scope exclusion list
 4. If target is NOT in the in-scope list → REFUSE and report

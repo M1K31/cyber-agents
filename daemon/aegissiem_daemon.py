@@ -40,20 +40,27 @@ except ImportError:  # pragma: no cover - optional when running UDP/API-only
     Observer = None  # type: ignore[assignment,misc]
 
 from .db import Database
+from .paths import asset_root, state_dir
 from .detection import DetectionEngine
 from .honeypot import HoneypotManager
 from .models import ThreatEvent, ThreatStatus
-from .response import ResponsePipeline
+from .redaction import redact_sensitive_data
+from .response import UNMANAGED, ResponsePipeline
 from .router_logs import FEED_SOURCE, ROUTER_LOG_EVENT, RouterLogIntake, read_batch
 from .syslog_parser import parse_line
 
 logger = logging.getLogger("aegissiem")
 
-CONFIG_PATH = Path.home() / ".aegissiem-daemon" / "config.yml"
-VAULT_THREAT_DIR = Path.home() / ".aegissiem-daemon" / "vault" / "threat-data"
+CONFIG_PATH = state_dir() / "config.yml"
+VAULT_THREAT_DIR = state_dir() / "vault" / "threat-data"
+
+NO_ROUTER = "No router is set up, so the address is only recorded. Nothing was blocked."
 
 # Same limit as for a signed request. The Hub stops retrying well before this.
 MAX_EVENT_AGE_SECONDS = 300
+MAX_PROMPT_CHARS = 60_000
+# Parts of a request that prove who sends it. They never go into a prompt.
+SIGN_IN_FIELDS = ("step_up_token", "step_up_credential", "totp_code", "operator_id")
 
 
 def load_config(path: Path = CONFIG_PATH) -> dict:
@@ -414,6 +421,35 @@ def ensure_shared_secret() -> None:
         )
 
 
+def _limit(request: web.Request, default: int = 100, maximum: int = 500) -> int:
+    try:
+        return max(1, min(int(request.query.get("limit", default)), maximum))
+    except ValueError:
+        return default
+
+
+# Endings that only resolve inside a home network or a private overlay network.
+_PRIVATE_SUFFIXES = (".local", ".lan", ".internal", ".home.arpa", ".localhost", ".ts.net")
+
+
+def _request_hostname(request: web.Request) -> str:
+    host = (request.headers.get("Host") or "").strip().lower()
+    return host[1:].split("]", 1)[0] if host.startswith("[") else host.rsplit(":", 1)[0]
+
+
+def _is_known_host(hostname: str, allowed: set[str]) -> bool:
+    """False for a public name that is not in ``allowed_hosts``.
+
+    A website can point its own name at this computer and then read the answers
+    (DNS rebinding). It can't do that with an address or a private name.
+    """
+    try:
+        ipaddress.ip_address(hostname.split("%")[0])
+        return True
+    except ValueError:
+        return "." not in hostname or hostname.endswith(_PRIVATE_SUFFIXES) or hostname in allowed
+
+
 def _is_loopback_request(request: web.Request) -> bool:
     if request.headers.get("X-Forwarded-For"):
         return False
@@ -423,15 +459,7 @@ def _is_loopback_request(request: web.Request) -> bool:
     # Anti-DNS-rebinding: a rebound page still connects to loopback but sends the
     # attacker's own domain as Host. Require the Host header to name loopback, so
     # a rebinding page cannot reach the loopback-only bootstrap/Freeze routes.
-    host = (request.headers.get("Host") or "").strip().lower()
-    if host:
-        if host.startswith("["):
-            hostname = host[1:].split("]", 1)[0]
-        else:
-            hostname = host.rsplit(":", 1)[0]
-        if hostname not in ("127.0.0.1", "::1", "localhost"):
-            return False
-    return True
+    return _request_hostname(request) in ("", "127.0.0.1", "::1", "localhost")
 
 
 def _is_cross_site_browser(request: web.Request) -> bool:
@@ -492,6 +520,7 @@ def create_api(
     step_up_auth: Any = None,
     engine: Optional[DetectionEngine] = None,
     intake: Optional[RouterLogIntake] = None,
+    allowed_hosts: tuple[str, ...] = (),
 ) -> web.Application:
     """Create the aiohttp web application with API routes, step-up auth, and policy controls.
 
@@ -524,7 +553,36 @@ def create_api(
                 hint = "Restore the file named in the log from a backup, or move it away to enroll again."
             return web.json_response({"detail": f"{exc}. {hint}"}, status=503)
 
-    app = web.Application(middlewares=[report_unusable_store])
+    @web.middleware
+    async def reject_forged_browser_requests(request: web.Request, handler: Any) -> web.StreamResponse:
+        """No other website may change state here. Signed peers and curl send neither header."""
+        if request.method not in ("GET", "HEAD", "OPTIONS") and _is_cross_site_browser(request):
+            return web.json_response({"detail": "cross-site request refused"}, status=403)
+        return await handler(request)
+
+    known_hosts = {str(name).strip().lower() for name in allowed_hosts}
+
+    @web.middleware
+    async def refuse_unknown_hosts(request: web.Request, handler: Any) -> web.StreamResponse:
+        hostname = _request_hostname(request)
+        if not _is_known_host(hostname, known_hosts):
+            return web.json_response(
+                {"detail": f"Unknown host name {hostname}. Add it to allowed_hosts in config.yml to use it."},
+                status=421,
+            )
+        return await handler(request)
+
+    async def add_security_headers(request: web.Request, response: web.StreamResponse) -> None:
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+            "object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        )
+
+    app = web.Application(middlewares=[refuse_unknown_hosts, reject_forged_browser_requests, report_unusable_store])
+    app.on_response_prepare.append(add_security_headers)
     nonce_store = NonceStore(ttl_seconds=600)
     policy_engine = pipeline.policy_engine
     engine = engine or DetectionEngine(db)
@@ -631,7 +689,9 @@ def create_api(
             "threats": aggregated,
             "open_threats": by_status.get("open", 0),
             "blocked_count": len(blocked),
-            "blocked_ips": len(blocked),
+            "blocked_ips": sum(b.router_name != UNMANAGED for b in blocked),
+            "recorded_only": sum(b.router_name == UNMANAGED for b in blocked),
+            "router_configured": bool(pipeline.router_host),
             "profile_count": profile_count,
             "active_profiles": active_profiles,
             "honeypot_events_24h": honeypot_events_24h,
@@ -643,8 +703,9 @@ def create_api(
 
     async def get_threats(request: web.Request) -> web.Response:
         status_filter = request.query.get("status")
-        limit = int(request.query.get("limit", "100"))
-        threats = db.get_threats(status=status_filter, limit=limit)
+        limit = _limit(request)
+        severities = [s for s in request.query.get("severity", "").upper().split(",") if s]
+        threats = db.get_threats(status=status_filter, limit=limit, severities=severities)
         return web.json_response([t.model_dump(mode="json") for t in threats])
 
     async def post_block_threat(request: web.Request) -> web.Response:
@@ -659,6 +720,8 @@ def create_api(
         result = await pipeline.block_threat(threat_id)
         if result == "blocked":
             return web.json_response({"status": "blocked", "threat_id": threat_id})
+        if result == "recorded_only":
+            return web.json_response({"status": "recorded_only", "threat_id": threat_id, "detail": NO_ROUTER})
         if result == "pending_approval":
             # Not a failure: the block is held for operator approval. 202 so the
             # dashboard shows "pending" rather than reporting an error and retrying.
@@ -686,11 +749,13 @@ def create_api(
         if not _is_loopback_request(request) and _authenticate_privileged(request, body) is None:
             return web.json_response({"status": "unauthorized"}, status=401)
         threat_id = int(request.match_info["id"])
+        if db.get_threat(threat_id) is None:
+            return web.json_response({"status": "not_found", "threat_id": threat_id}, status=404)
         db.update_threat_status(threat_id, ThreatStatus.resolved)
         return web.json_response({"status": "resolved", "threat_id": threat_id})
 
     async def get_profiles(request: web.Request) -> web.Response:
-        limit = int(request.query.get("limit", "100"))
+        limit = _limit(request)
         profiles = db.get_profiles(limit=limit)
         return web.json_response([p.model_dump(mode="json") for p in profiles])
 
@@ -730,7 +795,7 @@ def create_api(
         return web.json_response(_geoip_setting())
 
     async def get_honeypot_events(request: web.Request) -> web.Response:
-        limit = int(request.query.get("limit", "100"))
+        limit = _limit(request)
         events = db.get_honeypot_events(limit=limit)
         return web.json_response([e.model_dump(mode="json") for e in events])
 
@@ -777,7 +842,15 @@ def create_api(
             note=str(body.get("note") or ""),
         )
         if success:
-            return web.json_response({"status": "approved", "id": approval_id})
+            result = await pipeline.carry_out(approval_id)
+            detail = {
+                "recorded_only": NO_ROUTER,
+                "denied": "Approved, but the policy does not allow the block any more. Nothing was blocked.",
+                "failed": "Approved, but it could not be carried out. The log says why.",
+            }.get(result)
+            return web.json_response(
+                {"status": "approved", "id": approval_id, "result": result, **({"detail": detail} if detail else {})}
+            )
         if policy_engine.export_state().get("frozen"):
             return web.json_response(
                 {"status": "frozen", "detail": "Cannot approve actions while Ecosystem Freeze is active"},
@@ -812,6 +885,7 @@ def create_api(
         for b in blocked:
             d = b.model_dump(mode="json")
             d.setdefault("router", b.router_name)
+            d["enforced"] = b.router_name != UNMANAGED
             out.append(d)
         return web.json_response(out)
 
@@ -1126,7 +1200,7 @@ def create_api(
         return web.FileResponse(asset, headers={"Content-Type": "font/woff2"})
 
     async def serve_dashboard_index(request: web.Request) -> web.StreamResponse:
-        dash_dir = Path(__file__).resolve().parent.parent / "dashboard"
+        dash_dir = asset_root() / "dashboard"
         return web.FileResponse(dash_dir / "index.html")
 
     async def post_analyze(request: web.Request) -> web.Response:
@@ -1136,14 +1210,16 @@ def create_api(
         - command_router: {"project", "capability", ...context}
         - llm_service:    {"prompt", "context"}
         """
-        body = await request.json()
+        body = await _read_json_optional(request)
+        if not _is_loopback_request(request) and _authenticate_privileged(request, body) is None:
+            return web.json_response({"status": "unauthorized", "error": "sign-in required"}, status=401)
 
         # Build the prompt from whichever format was sent
         prompt = body.get("prompt")
         if not prompt:
             capability = body.get("capability", "threat_analysis")
             project = body.get("project", "")
-            context_data = {k: v for k, v in body.items() if k not in ("project", "capability")}
+            context_data = {k: v for k, v in body.items() if k not in ("project", "capability", *SIGN_IN_FIELDS)}
             prompt = (
                 f"You are a security analyst. Perform {capability} "
                 f"for project '{project}'.\n\nContext:\n{json.dumps(context_data, indent=2)}"
@@ -1161,6 +1237,9 @@ def create_api(
                 for t in recent_threats
             )
             prompt += f"\n\nRecent threats:\n{threat_summary}"
+
+        # The provider can be a cloud service.
+        prompt, _ = redact_sensitive_data(prompt[:MAX_PROMPT_CHARS])
 
         # Route through the ecosystem provider router rather than calling Ollama
         # directly, so a user who enabled Claude/Gemini/OpenAI in the shared AI
@@ -1253,15 +1332,15 @@ def create_api(
     app.router.add_get("/api/triage/runs", get_triage_runs)
     app.router.add_get("/api/triage/runs/{id}", get_triage_run_detail)
     app.router.add_get("/api/triage/runs/{id}/handoff", get_triage_run_handoff)
-    app.router.add_post("/api/threats/{id}/block", post_block_threat)
-    app.router.add_post("/api/threats/{id}/resolve", post_resolve_threat)
+    app.router.add_post(r"/api/threats/{id:\d+}/block", post_block_threat)
+    app.router.add_post(r"/api/threats/{id:\d+}/resolve", post_resolve_threat)
     app.router.add_get("/api/profiles", get_profiles)
     app.router.add_get("/api/settings/geoip", get_geoip_setting)
     app.router.add_post("/api/settings/geoip", post_geoip_setting)
     app.router.add_get("/api/honeypot/events", get_honeypot_events)
     app.router.add_get("/api/approvals", get_approvals)
-    app.router.add_post("/api/approvals/{id}/approve", post_approve)
-    app.router.add_post("/api/approvals/{id}/deny", post_deny)
+    app.router.add_post(r"/api/approvals/{id:\d+}/approve", post_approve)
+    app.router.add_post(r"/api/approvals/{id:\d+}/deny", post_deny)
     app.router.add_get("/api/blocked", get_blocked)
     app.router.add_post("/api/blocked/{id}/unblock", post_unblock)
     app.router.add_get("/api/policy/state", get_policy_state)
@@ -1289,7 +1368,7 @@ def create_api(
     app[COMMAND_RECEIVER] = command_receiver
     app.router.add_get("/ui/{name}", serve_ui_asset)
     app.router.add_get("/ui/fonts/{name}", serve_ui_font)
-    dash_dir = Path(__file__).resolve().parent.parent / "dashboard"
+    dash_dir = asset_root() / "dashboard"
 
     async def redirect_to_dashboard(request: web.Request) -> web.Response:
         raise web.HTTPFound("/dashboard/")
@@ -1408,6 +1487,9 @@ async def run_daemon():
         format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
     )
 
+    # httpx logs each address it calls, and the Slack webhook address is a secret.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+
     # 1. Load config
     config = load_config()
     logger.info("AegisSIEM daemon starting with config from %s", CONFIG_PATH)
@@ -1416,7 +1498,7 @@ async def run_daemon():
     ensure_ollama(config)
 
     # 3. Initialize components
-    db_path = config.get("db_path", str(Path.home() / ".aegissiem-daemon" / "aegissiem.db"))
+    db_path = config.get("db_path", str(state_dir() / "aegissiem.db"))
     db = Database(db_path)
 
     engine = DetectionEngine(db)
@@ -1456,7 +1538,7 @@ async def run_daemon():
         handler = SyslogFileHandler(engine, pipeline, loop, intake)
         handler.set_file(syslog_path)
         observer = Observer()
-        watch_dir = str(Path(syslog_path).parent)
+        watch_dir = os.path.realpath(Path(syslog_path).parent)
         observer.schedule(handler, watch_dir, recursive=False)
         try:
             observer.start()
@@ -1496,7 +1578,9 @@ async def run_daemon():
     api_host = resolve_api_host(config)
     _abort_if_already_serving(api_port)
     ensure_shared_secret()
-    app = create_api(db, pipeline, engine=engine, intake=intake)
+    app = create_api(
+        db, pipeline, engine=engine, intake=intake, allowed_hosts=tuple(config.get("allowed_hosts") or ())
+    )
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, api_host, api_port).start()

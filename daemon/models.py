@@ -91,8 +91,13 @@ class EscalationLevel(int, enum.Enum):
     OBSERVE = 0
     ALERT = 1
     CONTAIN = 2
-    PROFILED = 25
+    PROFILED = 25  # stored value; it sits between CONTAIN and INVESTIGATE
     INVESTIGATE = 3
+
+    @property
+    def rank(self) -> float:
+        """Position in the escalation order. Compare this, not the stored value."""
+        return 2.5 if self is EscalationLevel.PROFILED else float(self.value)
 
 
 class AttackerProfile(BaseModel):
@@ -135,5 +140,6 @@ class Approval(BaseModel):
     action: str
     status: str = "pending"
     summary: Optional[str] = None
+    threat_id: Optional[int] = None
     created_at: datetime = Field(default_factory=datetime.utcnow)
     resolved_at: Optional[datetime] = None

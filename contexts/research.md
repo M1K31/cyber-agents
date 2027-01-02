@@ -148,7 +148,7 @@ When developing detection rules, follow this structure:
    - Document what exists and what gaps remain
 
 3. DEVELOP the rule
-   - Follow skills/yara-rule-creation.md for YARA
+   - Follow the `yara-rule-creation` skill for YARA
    - Follow SigmaHQ schema v2 for Sigma
    - Include comprehensive metadata and references
    - Optimize for performance (see skill guides)

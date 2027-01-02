@@ -202,7 +202,7 @@ def test_real_watcher_follows_a_symlinked_folder_through_rotation(tmp_path):
 
     async def scenario(handler, log, db, pipeline):
         observer = Observer()
-        observer.schedule(handler, str(log.parent), recursive=False)
+        observer.schedule(handler, os.path.realpath(log.parent), recursive=False)
         observer.start()
         try:
             _append(log, _line(6))

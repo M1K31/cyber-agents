@@ -2,14 +2,12 @@
 // ===========================================================================
 // post-session-sanitize.js
 // ---------------------------------------------------------------------------
-// Claude Code Stop Hook — Session Context Sanitizer
+// Claude Code Stop Hook - Credential Detector
 //
-// Runs when the Claude Code session ends (or is compacted). Scans the
-// session context/output for patterns resembling private keys
-// (RSA, EC, DSA, Ed25519, OpenSSH), passwords, API tokens, and other
-// credentials. Replaces them with [REDACTED_CREDENTIAL] placeholders.
-//
-// Also produces a sanitization summary log in vault/sanitization-log.json.
+// Looks for private keys, passwords, API tokens and other credentials in the
+// answer that was just given. Tells the operator, and logs what kind was found
+// (never the value) in vault/sanitization-log.json. It does not change the
+// saved session: a credential that appeared there has to be replaced.
 //
 // Integration:
 //   Register in hooks/hooks.json under Stop hook.
@@ -23,17 +21,14 @@
 
 const fs = require('fs');
 const path = require('path');
+const { vaultDir, writePrivate, readInput, textOf } = require('./lib/project-dir');
 
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
 
 /** Sanitization log output path. */
-const SANITIZE_LOG = path.resolve(
-  process.env.CYBER_AGENTS_ROOT || path.resolve(__dirname, '..', '..'),
-  'vault',
-  'sanitization-log.json'
-);
+const SANITIZE_LOG = path.join(vaultDir(), 'sanitization-log.json');
 
 // ---------------------------------------------------------------------------
 // Credential Detection Patterns
@@ -245,11 +240,6 @@ function sanitize(text) {
  * @param {object} metadata - Session metadata
  */
 function writeSanitizationLog(redactions, metadata) {
-  const dir = path.dirname(SANITIZE_LOG);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-
   // Load existing log or start fresh
   let log = [];
   try {
@@ -273,98 +263,26 @@ function writeSanitizationLog(redactions, metadata) {
     log = log.slice(-100);
   }
 
-  fs.writeFileSync(SANITIZE_LOG, JSON.stringify(log, null, 2), 'utf-8');
+  writePrivate(SANITIZE_LOG, JSON.stringify(log, null, 2));
 }
 
 // ---------------------------------------------------------------------------
 // Hook Entry Point
 // ---------------------------------------------------------------------------
 
-/**
- * Main hook function — reads session context from stdin.
- * Claude Code passes session data as JSON on stdin for Stop hooks.
- * The sanitized output is written to stdout.
- */
 async function main() {
-  const chunks = [];
-  for await (const chunk of process.stdin) {
-    chunks.push(chunk);
-  }
-  const input = Buffer.concat(chunks).toString('utf-8').trim();
+  const input = await readInput();
+  const text = textOf(input && input.last_assistant_message);
+  const { redactions } = sanitize(text);
+  if (redactions.length === 0) return;
 
-  if (!input) {
-    process.exit(0);
-  }
-
-  let sessionData;
-  try {
-    sessionData = JSON.parse(input);
-  } catch {
-    // If not JSON, treat entire input as text to sanitize
-    sessionData = { content: input };
-  }
-
-  // Extract text content to sanitize from various possible structures
-  const textFields = [];
-  const extractText = (obj, prefix = '') => {
-    if (typeof obj === 'string') {
-      textFields.push({ path: prefix, value: obj });
-    } else if (Array.isArray(obj)) {
-      obj.forEach((item, i) => extractText(item, `${prefix}[${i}]`));
-    } else if (obj && typeof obj === 'object') {
-      for (const [key, val] of Object.entries(obj)) {
-        extractText(val, prefix ? `${prefix}.${key}` : key);
-      }
-    }
-  };
-  extractText(sessionData);
-
-  // --- Sanitize all text fields ---
-  let totalRedactions = [];
-  let sanitizedData = JSON.stringify(sessionData);
-
-  for (const field of textFields) {
-    const { sanitized, redactions } = sanitize(field.value);
-    if (redactions.length > 0) {
-      // Replace the original value in the serialized JSON
-      // Use a stable replacement approach for the full value
-      sanitizedData = sanitizedData.split(JSON.stringify(field.value).slice(1, -1))
-        .join(JSON.stringify(sanitized).slice(1, -1));
-      totalRedactions = totalRedactions.concat(redactions);
-    }
-  }
-
-  // --- Write sanitization log ---
-  if (totalRedactions.length > 0) {
-    const totalCount = totalRedactions.reduce((sum, r) => sum + r.count, 0);
-
-    writeSanitizationLog(totalRedactions, {
-      fields_scanned: textFields.length,
-      patterns_available: CREDENTIAL_PATTERNS.length,
-    });
-
-    process.stderr.write(
-      `[SESSION-SANITIZE] 🔒 Sanitization complete:\n` +
-      `  ${totalCount} credential(s) redacted across ${totalRedactions.length} pattern(s)\n`
-    );
-    for (const r of totalRedactions) {
-      process.stderr.write(
-        `  ${r.severity === 'critical' ? '🔴' : '🟡'} ${r.pattern_name}: ${r.count} instance(s) — ${r.description}\n`
-      );
-    }
-    process.stderr.write(`  → Log written to ${SANITIZE_LOG}\n`);
-  } else {
-    process.stderr.write(
-      `[SESSION-SANITIZE] ✅ No credentials detected in session context (${textFields.length} fields scanned).\n`
-    );
-  }
-
-  // Output sanitized data to stdout (Claude Code reads this back)
-  process.stdout.write(sanitizedData);
+  const found = redactions.map((r) => `${r.pattern_name} (${r.count})`).join(', ');
+  process.stdout.write(JSON.stringify({
+    systemMessage: `Possible credentials in the last answer: ${found}. They are still in the saved session, so replace any that are real.`,
+  }));
+  writeSanitizationLog(redactions, { patterns_available: CREDENTIAL_PATTERNS.length });
 }
 
 main().catch((err) => {
-  process.stderr.write(`[SESSION-SANITIZE] Error: ${err.message}\n`);
-  // On error, pass through original data — don't block session end
-  process.exit(0);
+  process.stderr.write(`[SESSION-SANITIZE] ${err.message}\n`);
 });

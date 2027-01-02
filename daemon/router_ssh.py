@@ -14,6 +14,7 @@ import asyncssh
 logger = logging.getLogger(__name__)
 
 DEFAULT_SSH_CONNECT_TIMEOUT = 10.0
+COMMAND_TIMEOUT = 15.0
 DEFAULT_KNOWN_HOSTS_PATH = "~/.aegissiem/known_hosts"
 
 
@@ -65,6 +66,10 @@ async def _ssh_connect(
     return await asyncio.wait_for(asyncssh.connect(**opts), timeout=float(connect_timeout) + 5.0)
 
 
+# Rules checked in one SSH command.
+RULES_PER_COMMAND = 50
+
+
 async def _run_command(
     host: str,
     command: str,
@@ -91,7 +96,7 @@ async def _run_command(
                 connect_timeout=connect_timeout,
                 known_hosts_path=known_hosts_path,
             ) as conn:
-                result = await conn.run(command, check=False)
+                result = await asyncio.wait_for(conn.run(command, check=False), COMMAND_TIMEOUT)
                 output = (result.stdout or "") + (result.stderr or "")
                 if result.exit_status == 0:
                     return True, output.strip()
@@ -136,8 +141,8 @@ async def block_ip(
     # iptables only holds IPv4 rules; an IPv6 address needs ip6tables or the
     # command simply fails and the address is never blocked.
     binary = "ip6tables" if ":" in ip else "iptables"
-    cmd_input = f"{binary} -I INPUT -s {q} -j DROP"
-    cmd_forward = f"{binary} -I FORWARD -s {q} -j DROP"
+    cmd_input = f"{binary} -C INPUT -s {q} -j DROP 2>/dev/null || {binary} -I INPUT -s {q} -j DROP"
+    cmd_forward = f"{binary} -C FORWARD -s {q} -j DROP 2>/dev/null || {binary} -I FORWARD -s {q} -j DROP"
 
     success_input, out1 = await _run_command(host, cmd_input, username, key_file, port)
     success_forward, out2 = await _run_command(host, cmd_forward, username, key_file, port)
@@ -198,29 +203,30 @@ async def unblock_ip(
     return confirmed
 
 
-async def reapply_blocks(
-    blocked_ips: list[str],
+async def missing_rules(
+    ips: list[str],
     host: str,
     username: str = "admin",
     key_file: Optional[str] = None,
     port: int = 22,
-) -> int:
-    """Re-apply all block rules (e.g., after router reboot).
-
-    Args:
-        blocked_ips: List of IP addresses to block.
-        host: Router hostname or IP.
-        username: SSH username.
-        key_file: Path to SSH private key.
-        port: SSH port.
-
-    Returns:
-        Number of IPs successfully blocked.
-    """
-    success_count = 0
-    for ip in blocked_ips:
-        if await block_ip(ip, host, username, key_file, port):
-            success_count += 1
-
-    logger.info("Reapplied blocks: %d/%d successful on %s", success_count, len(blocked_ips), host)
-    return success_count
+) -> Optional[list[str]]:
+    """The addresses for which the router lacks a DROP rule; None when it could not tell."""
+    missing: list[str] = []
+    for start in range(0, len(ips), RULES_PER_COMMAND):
+        batch = ips[start : start + RULES_PER_COMMAND]
+        checks = []
+        for number, ip in enumerate(batch):
+            binary = "ip6tables" if ":" in ip else "iptables"
+            for chain in ("INPUT", "FORWARD"):
+                checks.append(
+                    f"{binary} -C {chain} -s {shlex.quote(ip)} -j DROP 2>/dev/null; echo {chain}{number}=$?"
+                )
+        reached, output = await _run_command(host, "; ".join(checks), username, key_file, port)
+        codes = dict(line.strip().split("=", 1) for line in output.splitlines() if "=" in line)
+        for number, ip in enumerate(batch):
+            found = [codes.get(f"{chain}{number}") for chain in ("INPUT", "FORWARD")]
+            if not reached or any(code not in ("0", "1") for code in found):
+                return None
+            if found != ["0", "0"]:
+                missing.append(ip)
+    return missing

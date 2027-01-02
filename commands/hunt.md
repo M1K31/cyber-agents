@@ -1,3 +1,7 @@
+---
+description: Hunt for threats in logs, telemetry or packet captures and write detection rules
+---
+
 # /hunt — Threat Hunting Command
 
 > Slash command for ingesting log snippets, PCAP summaries, or telemetry data to identify adversary activity, extract IOCs, and generate detection rules.
@@ -128,7 +132,7 @@ STEP 4: GENERATE DETECTION RULES (if --output-rules specified)
     - Include: falsepositives, level, tags (ATT&CK)
 
   YARA Rule (if file artifacts found):
-    - Follow skills/yara-rule-creation.md patterns
+    - Follow the `yara-rule-creation` skill patterns
     - Include metadata, optimized conditions
 
   Snort/Suricata Rule (if network patterns found):

@@ -1,3 +1,8 @@
+---
+name: defense-evasion
+description: Evasion techniques mapped to MITRE ATT&CK TA0005, with detection indicators, for authorized red team engagements
+---
+
 # Skill: Defense Evasion
 
 > Patterns and techniques for evading defensive controls during authorized Red Team engagements, mapped to MITRE ATT&CK Tactic TA0005 (Defense Evasion). Includes Living-off-the-Land techniques, payload obfuscation, and strategies for bypassing AV/EDR.

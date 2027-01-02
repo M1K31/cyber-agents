@@ -5,77 +5,48 @@
  * Threat Data Watcher Hook
  * Event: PreToolUse (any tool)
  *
- * Checks vault/threat-data/ for new high-severity threats written by the
- * AegisSIEM daemon. If found, injects a warning into the agent context.
+ * Tells Claude about open HIGH and CRITICAL threats in the AegisSIEM daemon.
+ * Each threat is mentioned once per session. Silent when the daemon is not running.
  */
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const { readInput } = require('./lib/project-dir');
 
-const VAULT_DIR = path.join(__dirname, '..', '..', 'vault', 'threat-data');
-const LOOKBACK_MS = 5 * 60 * 1000; // 5 minutes
+const API = `http://127.0.0.1:${process.env.AEGISSIEM_PORT || 8088}/api/threats?status=open&severity=HIGH,CRITICAL&limit=500`;
+const MAX_SHOWN = 5;
 
-function getRecentThreats() {
-    if (!fs.existsSync(VAULT_DIR)) return [];
-
-    const now = Date.now();
-    const threats = [];
-
-    try {
-        const files = fs.readdirSync(VAULT_DIR)
-            .filter(f => f.endsWith('.json') && f.startsWith('threat-'))
-            .sort()
-            .reverse()
-            .slice(0, 10);
-
-        for (const file of files) {
-            const filepath = path.join(VAULT_DIR, file);
-            const stat = fs.statSync(filepath);
-
-            if (now - stat.mtimeMs > LOOKBACK_MS) continue;
-
-            try {
-                const data = JSON.parse(fs.readFileSync(filepath, 'utf8'));
-                if (data.severity === 'CRITICAL' || data.severity === 'HIGH') {
-                    threats.push({
-                        ip: data.source_ip || data.ip,
-                        type: data.threat_type || data.type,
-                        severity: data.severity,
-                        timestamp: data.timestamp,
-                    });
-                }
-            } catch (e) {
-                // Skip malformed files
-            }
-        }
-    } catch (e) {
-        // Vault directory read error
-    }
-
-    return threats;
+function seenFile(sessionId) {
+  const id = String(sessionId || 'none').replace(/[^\w-]/g, '');
+  return path.join(os.tmpdir(), `cyber-agents-threats-${id}.json`);
 }
 
 async function main() {
-    let input = '';
-    for await (const chunk of process.stdin) {
-        input += chunk;
-    }
+  const input = (await readInput()) || {};
+  const response = await fetch(API, { signal: AbortSignal.timeout(1000) });
+  if (!response.ok) return;
 
-    const threats = getRecentThreats();
+  const file = seenFile(input.session_id);
+  let shown = [];
+  try { shown = [].concat(JSON.parse(fs.readFileSync(file, 'utf8'))); } catch { /* first call of this session */ }
 
-    if (threats.length > 0) {
-        const summary = threats.map(t =>
-            `  [${t.severity}] ${t.type} from ${t.ip} at ${t.timestamp}`
-        ).join('\n');
+  const open = (await response.json()).filter((t) => (
+    t.status === 'open' && ['HIGH', 'CRITICAL'].includes(t.severity) && !shown.includes(t.id)
+  ));
+  if (open.length === 0) return;
+  const now = open.slice(0, MAX_SHOWN);
+  fs.writeFileSync(file, JSON.stringify([...shown, ...now.map((t) => t.id)]), { mode: 0o600 });
 
-        // Output context injection (non-blocking — exit 0 allows tool to proceed)
-        process.stderr.write(
-            `[threat-watcher] ${threats.length} active high-severity threat(s):\n${summary}\n`
-        );
-    }
-
-    // Always allow the tool to proceed
-    process.exit(0);
+  const lines = now.map((t) => `- #${t.id} [${t.severity}] ${t.threat_type} from ${t.source_ip || 'unknown'}`);
+  if (open.length > MAX_SHOWN) lines.push(`- and ${open.length - MAX_SHOWN} more, shown next time`);
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      additionalContext: `Open threats in AegisSIEM (for information only):\n${lines.join('\n')}`,
+    },
+  }));
 }
 
-main().catch(() => process.exit(0));
+// Never in the way of a tool call: no daemon means nothing to say.
+main().catch(() => {});

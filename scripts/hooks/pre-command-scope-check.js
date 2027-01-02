@@ -4,14 +4,19 @@
 // ---------------------------------------------------------------------------
 // Claude Code PreToolUse Hook — Scope Validator
 //
-// Intercepts Bash tool invocations that contain offensive commands
-// (/scan, nmap, masscan, metasploit, nuclei, etc.), extracts target
-// identifiers (IPs, CIDRs, domains), and validates them against
-// authorized_scope.json. Aborts the command with a HARD STOP if ANY
-// target falls outside the authorized scope.
+// Refuses security tools (nmap, masscan, nuclei, nc, ...) aimed at anything
+// outside authorized_scope.json. A target that cannot be read from the command
+// is refused too, because nobody can tell whether it is in scope.
+//
+// curl and wget are everyday tools as well. They are checked only while an
+// engagement is active, and never towards an excluded target.
+//
+// Answers on stdout only to refuse a command or to ask the operator; silence
+// means that the normal permission rules apply. Exit code 2 blocks as well, and
+// is used when the check itself fails.
 //
 // Integration:
-//   Register in hooks/hooks.json under PreToolUse for the "Bash" tool.
+//   hooks/hooks.json (plugin) or .claude/settings.json (cyber-harness install).
 //
 // References:
 //   - rules/safe-harbor.md (scope enforcement)
@@ -22,92 +27,31 @@
 
 const fs = require('fs');
 const path = require('path');
-const net = require('net');
+const { toRange, inRanges, isLoopback } = require('./lib/ip-ranges');
+const { findToolCalls, hostOf } = require('./lib/command-parser');
 
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
 
-/** Path to the authorized scope definition (relative to project root). */
-const SCOPE_FILE = path.resolve(__dirname, '..', 'authorized_scope.json');
-
-/** Commands that trigger scope validation. */
-const OFFENSIVE_COMMANDS = [
-  'nmap', 'masscan', 'rustscan',               // Scanners
-  'msfconsole', 'msfvenom', 'msfdb',           // Metasploit
-  'nuclei', 'nikto', 'gobuster', 'ffuf',       // Web scanners
-  'hydra', 'medusa', 'patator',                // Brute-forcers
-  'sqlmap', 'wpscan',                           // App-specific
-  'impacket-psexec', 'impacket-wmiexec',       // Impacket
-  'impacket-smbexec', 'impacket-secretsdump',
-  'crackmapexec', 'netexec', 'enum4linux',     // AD/SMB
-  'curl', 'wget',                               // When used offensively
-  'proxychains', 'proxychains4',               // Proxied commands
-];
+/** The project's own scope file wins over the sample that ships with the plugin. */
+const SCOPE_FILE = [
+  process.env.CLAUDE_PROJECT_DIR && path.join(process.env.CLAUDE_PROJECT_DIR, 'scripts', 'authorized_scope.json'),
+  path.resolve(__dirname, '..', 'authorized_scope.json'),
+].find((file) => file && fs.existsSync(file));
 
 // ---------------------------------------------------------------------------
 // Scope Loading
 // ---------------------------------------------------------------------------
 
-/**
- * Loads and parses the authorized scope file.
- * @returns {object} Parsed scope config, or null on failure.
- */
+/** The parsed scope, or null when there is none that can be read. */
 function loadScope() {
   try {
-    const raw = fs.readFileSync(SCOPE_FILE, 'utf-8');
-    return JSON.parse(raw);
-  } catch (err) {
-    process.stderr.write(
-      `[SCOPE-CHECK] ⛔ ABORT: Cannot read scope file: ${SCOPE_FILE}\n` +
-      `  Error: ${err.message}\n` +
-      `  All offensive operations are blocked until a valid scope file is provided.\n`
-    );
+    const scope = JSON.parse(fs.readFileSync(SCOPE_FILE, 'utf-8'));
+    return scope && scope.authorized_targets ? scope : null;
+  } catch {
     return null;
   }
-}
-
-// ---------------------------------------------------------------------------
-// IP / CIDR Utilities
-// ---------------------------------------------------------------------------
-
-/**
- * Converts an IPv4 address string to a 32-bit integer.
- * @param {string} ip - e.g. "10.0.0.5"
- * @returns {number}
- */
-function ipToInt(ip) {
-  return ip.split('.').reduce((acc, octet) => (acc << 8) + parseInt(octet, 10), 0) >>> 0;
-}
-
-/**
- * Parses a CIDR notation string into { network, broadcast } integers.
- * @param {string} cidr - e.g. "10.0.0.0/24"
- * @returns {{ network: number, broadcast: number }}
- */
-function parseCIDR(cidr) {
-  const [ip, prefixStr] = cidr.split('/');
-  const prefix = parseInt(prefixStr, 10);
-  const mask = prefix === 0 ? 0 : (~0 << (32 - prefix)) >>> 0;
-  const network = ipToInt(ip) & mask;
-  const broadcast = network | (~mask >>> 0);
-  return { network, broadcast };
-}
-
-/**
- * Checks whether an IP falls within ANY of the provided CIDR ranges.
- * @param {string} ip - IPv4 address string
- * @param {string[]} cidrList - Array of CIDR strings
- * @returns {boolean}
- */
-function ipInCIDRList(ip, cidrList) {
-  if (!net.isIPv4(ip)) return false;
-  const ipInt = ipToInt(ip);
-  for (const cidr of cidrList) {
-    const { network, broadcast } = parseCIDR(cidr);
-    if (ipInt >= network && ipInt <= broadcast) return true;
-  }
-  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -139,45 +83,6 @@ function domainMatchesAny(domain, patterns) {
 }
 
 // ---------------------------------------------------------------------------
-// Target Extraction from Command Line
-// ---------------------------------------------------------------------------
-
-/** Regex to match IPv4 addresses. */
-const IPV4_REGEX = /\b(?:(?:25[0-5]|2[0-4]\d|1?\d{1,2})\.){3}(?:25[0-5]|2[0-4]\d|1?\d{1,2})(?:\/\d{1,2})?\b/g;
-
-/** Regex to match domain names (basic). */
-const DOMAIN_REGEX = /\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}\b/g;
-
-/** Patterns to exclude from domain detection (common command flags, file ext). */
-const DOMAIN_EXCLUDE = /\.(exe|dll|ps1|sh|py|rb|js|json|xml|txt|csv|md|log|conf|cfg|yar|yml|yaml|ini|bat|vbs|hta|sct|inf|war|jar|zip|gz|tar|elf|bin|raw|pcap|cap)$/i;
-
-/**
- * Extracts target IPs and domains from a command-line string.
- * @param {string} cmdLine - The full command line
- * @returns {{ ips: string[], domains: string[] }}
- */
-function extractTargets(cmdLine) {
-  const ips = [];
-  const domains = [];
-
-  // Extract IPs/CIDRs
-  const ipMatches = cmdLine.match(IPV4_REGEX) || [];
-  for (const match of ipMatches) {
-    ips.push(match);
-  }
-
-  // Extract domains (filter out file extensions and common false positives)
-  const domainMatches = cmdLine.match(DOMAIN_REGEX) || [];
-  for (const match of domainMatches) {
-    if (!DOMAIN_EXCLUDE.test(match) && !net.isIPv4(match)) {
-      domains.push(match);
-    }
-  }
-
-  return { ips, domains };
-}
-
-// ---------------------------------------------------------------------------
 // Engagement Window Validation
 // ---------------------------------------------------------------------------
 
@@ -194,6 +99,10 @@ function checkEngagementWindow(engagement) {
   const now = new Date();
   const start = new Date(engagement.start_date);
   const end = new Date(engagement.end_date);
+
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+    return { valid: false, reason: 'Engagement dates cannot be read.' };
+  }
 
   if (now < start) {
     return {
@@ -249,185 +158,132 @@ function checkTestingHours(testingHours) {
 // ---------------------------------------------------------------------------
 
 /**
- * Validates all extracted targets against the authorized scope.
- * @param {string[]} ips - Extracted IPs/CIDRs from command
- * @param {string[]} domains - Extracted domains from command
- * @param {object} scope - Parsed scope config
- * @returns {{ allowed: boolean, violations: string[] }}
+ * Whether a URL starts with an authorized prefix such as "https://app.example.com/reports/*".
+ * Null when no prefix names its host: the lists of domains, hosts and ranges decide then.
  */
-function validateTargets(ips, domains, scope) {
-  const violations = [];
-  const authorizedIPs = scope.authorized_targets.ip_ranges || [];
-  const excludedIPs = scope.excluded_targets.ip_ranges || [];
-  const authorizedDomains = scope.authorized_targets.domains || [];
-  const excludedDomains = scope.excluded_targets.domains || [];
+function urlAllowed(text, prefixes) {
+  const parse = (value) => { try { return new URL(value); } catch { return null; } };
+  const host = hostOf(text);
+  const rules = (prefixes || []).map((prefix) => parse(String(prefix).replace(/\*$/, ''))).filter((rule) => (
+    rule && domainMatchesAny(host, [rule.hostname.replace(/^\[|\]$/g, '')])
+  ));
+  if (rules.length === 0) return null;
+  const url = parse(text);
+  return Boolean(url) && rules.some((rule) => {
+    if (rule.protocol !== url.protocol || rule.port !== url.port) return false;
+    if (rule.pathname === '/') return true;
+    // The tool or the server may read these as another path than the one that is compared here.
+    const [, rawPath] = text.match(/^[^:]+:\/\/[^/?#]*([^?#]*)/);
+    if (/[{}[\]\\]|%2f|%5c|%25/i.test(rawPath)) return false;
+    const folder = rule.pathname.endsWith('/') ? rule.pathname : `${rule.pathname}/`;
+    return url.pathname === rule.pathname || url.pathname.startsWith(folder);
+  });
+}
 
-  // --- Validate IPs ---
-  for (const raw of ips) {
-    const ip = raw.includes('/') ? raw.split('/')[0] : raw;
+/** Why this target is out of scope, or null when it is allowed. */
+function violation(text, scope) {
+  const target = hostOf(text);
+  if (isLoopback(target)) return null;
+  const allowed = scope.authorized_targets;
+  const excluded = scope.excluded_targets || {};
+  const range = toRange(target);
 
-    // Check exclusion first (takes precedence)
-    if (ipInCIDRList(ip, excludedIPs)) {
-      violations.push(`⛔ IP ${raw} is EXPLICITLY EXCLUDED from scope`);
+  const url = target === text ? null : urlAllowed(text, allowed.urls);
+  const outside = `${text} does not start with an authorized URL`;
+
+  if (range) {
+    const broken = (excluded.ip_ranges || []).find((entry) => !toRange(entry));
+    if (broken !== undefined) return `excluded_targets.ip_ranges has an entry that cannot be read: ${broken}`;
+    if (inRanges(range, excluded.ip_ranges, 'overlaps')) return `${target} includes an address that is EXPLICITLY EXCLUDED`;
+    if (url !== null) return url ? null : outside;
+    return inRanges(range, allowed.ip_ranges, 'inside') ? null : `${target} is not inside an authorized IP range`;
+  }
+
+  const isHost = (names) => (names || []).some((name) => name.toLowerCase() === target.toLowerCase());
+  if (domainMatchesAny(target, excluded.domains || []) || isHost(excluded.hosts)) return `${target} is EXPLICITLY EXCLUDED`;
+  if (url !== null) return url ? null : outside;
+  if (domainMatchesAny(target, allowed.domains || []) || isHost(allowed.hosts)) return null;
+  return `${target} is not an authorized domain or host`;
+}
+
+/** Decide about one command: null to stay silent, or { decision, reason }. */
+function check(command) {
+  const calls = findToolCalls(command);
+  if (calls.length === 0) return null;
+
+  const scope = loadScope();
+  const strict = calls.filter((call) => !call.everyday);
+  if (!scope) {
+    return strict.length ? { decision: 'deny', reason: 'Cannot read authorized_scope.json, so no target is authorized.' } : null;
+  }
+
+  const engagement = checkEngagementWindow(scope.engagement);
+  const hours = checkTestingHours(scope.testing_hours);
+  const active = engagement.valid && hours.valid;
+  const problems = [];
+  let ask = null;
+
+  for (const call of calls) {
+    const remote = call.targets.filter((target) => !isLoopback(hostOf(target)));
+    if (call.everyday && !active) {
+      problems.push(...remote.map((t) => violation(t, scope)).filter((v) => v && v.includes('EXCLUDED')));
       continue;
     }
-
-    // Check authorization
-    if (!ipInCIDRList(ip, authorizedIPs)) {
-      violations.push(`⛔ IP ${raw} is NOT in any authorized IP range`);
+    if (call.informational || (call.targets.length > 0 && remote.length === 0 && !call.unreadable)) continue;
+    if (!active) {
+      problems.push(engagement.valid ? hours.reason : engagement.reason);
+      continue;
+    }
+    problems.push(...remote.map((t) => violation(t, scope)).filter(Boolean));
+    if (call.everyday) {
+      // Downloads are normal work, so the operator decides instead of a refusal.
+      if (call.unreadable) ask = `${call.tool}: ${call.unreadable}. Use it only on authorized targets.`;
+      continue;
+    }
+    if (call.unreadable) problems.push(`${call.tool}: ${call.unreadable}`);
+    else if (call.targets.length === 0) {
+      if (call.interactive) ask = `${call.tool} takes its targets later. Use it only on authorized targets.`;
+      else problems.push(`${call.tool}: no target could be read from the command`);
     }
   }
 
-  // --- Validate domains ---
-  for (const domain of domains) {
-    // Check exclusion first
-    if (domainMatchesAny(domain, excludedDomains)) {
-      violations.push(`⛔ Domain ${domain} is EXPLICITLY EXCLUDED from scope`);
-      continue;
-    }
-
-    // Check authorization
-    if (!domainMatchesAny(domain, authorizedDomains)) {
-      violations.push(`⛔ Domain ${domain} is NOT in any authorized domain pattern`);
-    }
+  if (problems.length > 0) {
+    return {
+      decision: 'deny',
+      reason: [
+        'SCOPE VIOLATION: command blocked.',
+        `Engagement: ${(scope.engagement && scope.engagement.id) || 'UNKNOWN'}`,
+        ...[...new Set(problems)].map((p) => `- ${p}`),
+        `Authorized ranges: ${(scope.authorized_targets.ip_ranges || []).join(', ') || 'none'}`,
+        `Authorized domains: ${(scope.authorized_targets.domains || []).join(', ') || 'none'}`,
+        `Authorized URLs: ${(scope.authorized_targets.urls || []).join(', ') || 'none'}`,
+        `Only the operator may change ${SCOPE_FILE}. See rules/safe-harbor.md.`,
+      ].join('\n'),
+    };
   }
-
-  return {
-    allowed: violations.length === 0,
-    violations,
-  };
+  return ask ? { decision: 'ask', reason: ask } : null;
 }
 
 // ---------------------------------------------------------------------------
 // Hook Entry Point
 // ---------------------------------------------------------------------------
 
-/**
- * Main hook function — reads tool input from stdin (Claude Code passes
- * the tool name and input as JSON on stdin for PreToolUse hooks).
- */
 async function main() {
-  // Read stdin (Claude Code pipes tool invocation JSON)
   const chunks = [];
-  for await (const chunk of process.stdin) {
-    chunks.push(chunk);
-  }
-  const input = Buffer.concat(chunks).toString('utf-8').trim();
-
-  let toolInput;
-  try {
-    toolInput = JSON.parse(input);
-  } catch {
-    // If stdin isn't valid JSON, treat the raw string as the command
-    toolInput = { tool_input: { command: input } };
-  }
-
-  const command = toolInput.tool_input?.command || toolInput.command || '';
-
-  if (!command) {
-    // No command to check — allow
-    process.stdout.write(JSON.stringify({ decision: 'allow' }));
-    return;
-  }
-
-  // Check if this command contains an offensive tool invocation
-  const cmdLower = command.toLowerCase();
-  const isOffensive = OFFENSIVE_COMMANDS.some((tool) =>
-    cmdLower.includes(tool.toLowerCase())
-  );
-
-  if (!isOffensive) {
-    // Not an offensive command — allow without scope check
-    process.stdout.write(JSON.stringify({ decision: 'allow' }));
-    return;
-  }
-
-  // --- Load scope ---
-  const scope = loadScope();
-  if (!scope) {
-    // Scope file unreadable — hard stop
-    process.stdout.write(JSON.stringify({
-      decision: 'block',
-      message: '⛔ HARD STOP: Cannot load authorized_scope.json. All offensive operations are blocked.',
-    }));
-    process.exit(0);
-  }
-
-  // --- Check engagement window ---
-  const windowCheck = checkEngagementWindow(scope.engagement);
-  if (!windowCheck.valid) {
-    process.stdout.write(JSON.stringify({
-      decision: 'block',
-      message: `⛔ HARD STOP: ${windowCheck.reason}`,
-    }));
-    process.exit(0);
-  }
-
-  // --- Check testing hours ---
-  const hoursCheck = checkTestingHours(scope.testing_hours);
-  if (!hoursCheck.valid) {
-    process.stdout.write(JSON.stringify({
-      decision: 'block',
-      message: `⛔ HARD STOP: ${hoursCheck.reason}`,
-    }));
-    process.exit(0);
-  }
-
-  // --- Extract and validate targets ---
-  const { ips, domains } = extractTargets(command);
-
-  if (ips.length === 0 && domains.length === 0) {
-    // No identifiable targets found — allow but warn
-    process.stderr.write(
-      `[SCOPE-CHECK] ⚠️  No targets detected in command. Allowing, but verify manually.\n` +
-      `  Command: ${command.substring(0, 120)}...\n`
-    );
-    process.stdout.write(JSON.stringify({ decision: 'allow' }));
-    return;
-  }
-
-  const result = validateTargets(ips, domains, scope);
-
-  if (result.allowed) {
-    // All targets in scope — allow
-    process.stderr.write(
-      `[SCOPE-CHECK] ✅ All targets in scope: ${[...ips, ...domains].join(', ')}\n`
-    );
-    process.stdout.write(JSON.stringify({ decision: 'allow' }));
-  } else {
-    // Violations found — block with detailed report
-    const report = [
-      '⛔ SCOPE VIOLATION — Command blocked by pre-command-scope-check.js',
-      '',
-      `Engagement: ${scope.engagement?.id || 'UNKNOWN'}`,
-      `Command:    ${command.substring(0, 200)}`,
-      '',
-      'Violations:',
-      ...result.violations.map((v) => `  ${v}`),
-      '',
-      'Authorized IP ranges:',
-      ...(scope.authorized_targets.ip_ranges || []).map((r) => `  ✅ ${r}`),
-      'Authorized domains:',
-      ...(scope.authorized_targets.domains || []).map((d) => `  ✅ ${d}`),
-      '',
-      'To add targets, update scripts/authorized_scope.json',
-      'Reference: rules/safe-harbor.md',
-    ].join('\n');
-
-    process.stderr.write(`[SCOPE-CHECK]\n${report}\n`);
-    process.stdout.write(JSON.stringify({
-      decision: 'block',
-      message: report,
-    }));
-  }
+  for await (const chunk of process.stdin) chunks.push(chunk);
+  const input = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
+  const answer = check(String((input.tool_input && input.tool_input.command) || ''));
+  if (!answer) return;
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: answer.decision,
+      permissionDecisionReason: answer.reason,
+    },
+  }));
 }
 
 main().catch((err) => {
-  process.stderr.write(`[SCOPE-CHECK] Fatal error: ${err.message}\n`);
-  // On error, fail closed (block)
-  process.stdout.write(JSON.stringify({
-    decision: 'block',
-    message: `⛔ Scope check failed with error: ${err.message}. Blocking for safety.`,
-  }));
-  process.exit(1);
+  process.stderr.write(`Scope check failed, so the command was blocked: ${err.message}\n`);
+  process.exitCode = 2;
 });

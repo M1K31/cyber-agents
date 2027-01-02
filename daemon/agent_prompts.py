@@ -9,9 +9,11 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from .paths import asset_root
+
 _SAFE_AGENT_NAME = re.compile(r"^[a-z0-9-]+$")
 _FRONTMATTER_RE = re.compile(r"^---\s*\n.*?\n---\s*\n?", re.DOTALL)
-_DEFAULT_AGENTS_DIR = Path(__file__).resolve().parent.parent / "agents"
+_DEFAULT_AGENTS_DIR = asset_root() / "agents"
 _MAX_ROLE_CHARS = 1800
 
 

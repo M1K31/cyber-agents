@@ -1,49 +1,46 @@
 {
+  "description": "Scope check, threat notices, IOC collection, Hub events and credential detection",
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "tool == \"Bash\"",
+        "matcher": "Bash",
         "hooks": [
           {
             "type": "command",
-            "command": "node scripts/hooks/pre-command-scope-check.js",
-            "description": "Validates command targets against authorized_scope.json. Blocks out-of-scope offensive commands.",
-            "timeout_ms": 5000
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/hooks/pre-command-scope-check.js\"",
+            "timeout": 10
           }
         ]
       },
       {
-        "matcher": "",
+        "matcher": "*",
         "hooks": [
           {
             "type": "command",
-            "command": "node scripts/hooks/threat-data-watcher.js",
-            "description": "Checks vault/threat-data/ for recent high-severity threats and injects them as context.",
-            "timeout_ms": 3000
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/hooks/threat-data-watcher.js\"",
+            "timeout": 3
           }
         ]
       }
     ],
     "PostToolUse": [
       {
-        "matcher": "tool == \"Bash\" || tool == \"Read\" || tool == \"Grep\"",
+        "matcher": "Bash|Read|Grep",
         "hooks": [
           {
             "type": "command",
-            "command": "node scripts/hooks/ioc-extractor.js",
-            "description": "Extracts IOCs (IPs, domains, hashes, URLs) from tool output and appends to vault/iocs.csv.",
-            "timeout_ms": 3000
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/hooks/ioc-extractor.js\"",
+            "timeout": 5
           }
         ]
       },
       {
-        "matcher": "tool == \"Bash\"",
+        "matcher": "Bash",
         "hooks": [
           {
             "type": "command",
-            "command": "node scripts/hooks/ecosystem-event-publisher.js",
-            "description": "Detects iptables block/unblock commands and publishes events to the ecosystem registry.",
-            "timeout_ms": 5000
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/hooks/ecosystem-event-publisher.js\"",
+            "timeout": 10
           }
         ]
       }
@@ -53,9 +50,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node scripts/hooks/post-session-sanitize.js",
-            "description": "Scans session context for private keys, credentials, and API tokens. Redacts and logs findings.",
-            "timeout_ms": 10000
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/hooks/post-session-sanitize.js\"",
+            "timeout": 10
           }
         ]
       }

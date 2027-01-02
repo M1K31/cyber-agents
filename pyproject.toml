@@ -45,8 +45,43 @@ aegissiem-daemon = "daemon.aegissiem_daemon:main"
 cyber-harness = "installer.cli:main"
 
 [tool.setuptools]
-# Include non-Python files in the sdist/wheel
-include-package-data = true
+include-package-data = false
+packages = [
+    "daemon", "installer",
+    "cyber_agents_assets",
+    "cyber_agents_assets.agents", "cyber_agents_assets.skills", "cyber_agents_assets.commands",
+    "cyber_agents_assets.rules", "cyber_agents_assets.contexts", "cyber_agents_assets.hooks",
+    "cyber_agents_assets.mcp-configs", "cyber_agents_assets.mcp-servers",
+    "cyber_agents_assets.dashboard", "cyber_agents_assets.scripts", "cyber_agents_assets.scripts.hooks",
+]
 
-[tool.setuptools.packages.find]
-include = ["daemon*", "installer*"]
+[tool.setuptools.package-dir]
+daemon = "daemon"
+installer = "installer"
+cyber_agents_assets = "."
+"cyber_agents_assets.agents" = "agents"
+"cyber_agents_assets.skills" = "skills"
+"cyber_agents_assets.commands" = "commands"
+"cyber_agents_assets.rules" = "rules"
+"cyber_agents_assets.contexts" = "contexts"
+"cyber_agents_assets.hooks" = "hooks"
+"cyber_agents_assets.mcp-configs" = "mcp-configs"
+"cyber_agents_assets.mcp-servers" = "mcp-servers"
+"cyber_agents_assets.dashboard" = "dashboard"
+"cyber_agents_assets.scripts" = "scripts"
+"cyber_agents_assets.scripts.hooks" = "scripts/hooks"
+
+[tool.setuptools.package-data]
+installer = ["legacy_files.json"]
+cyber_agents_assets = ["CLAUDE.md"]
+"cyber_agents_assets.agents" = ["*.md"]
+"cyber_agents_assets.skills" = ["*/SKILL.md"]
+"cyber_agents_assets.commands" = ["*.md"]
+"cyber_agents_assets.rules" = ["*.md"]
+"cyber_agents_assets.contexts" = ["*.md"]
+"cyber_agents_assets.hooks" = ["*.json"]
+"cyber_agents_assets.mcp-configs" = ["*.json"]
+"cyber_agents_assets.mcp-servers" = ["*.py"]
+"cyber_agents_assets.dashboard" = ["*"]
+"cyber_agents_assets.scripts" = ["*.sh", "*.json"]
+"cyber_agents_assets.scripts.hooks" = ["*.js", "lib/*.js"]

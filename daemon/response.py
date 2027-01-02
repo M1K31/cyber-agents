@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import time
 from datetime import datetime
 from typing import Any, Callable, Optional
 
@@ -25,7 +26,7 @@ from .models import (
 )
 from .notifications import notify
 from .recon import run_recon
-from .router_ssh import block_ip, unblock_ip
+from .router_ssh import block_ip, missing_rules, unblock_ip
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,11 @@ def _unified_approval_key(db: Database, approval_id: int) -> str:
     scope = hashlib.sha256(raw_path.encode("utf-8")).hexdigest()[:10]
     return f"cyber-agents-{scope}-{approval_id}"
 
+
+# Router name of a block that was only written down, because no router is set up.
+UNMANAGED = "unmanaged"
+# How often to check that the router still holds the rules. It loses them on a restart.
+RULE_CHECK_SECONDS = 300
 
 # Sentinel: "this address has no revert queued" (None is a valid threat id).
 _NOT_QUEUED = object()
@@ -69,6 +75,7 @@ class ApprovalManager:
         on_deny: str = "abort",
         revert_plan: dict[str, Any] | None = None,
         ttl_seconds: int | None = 3600,
+        threat_id: int | None = None,
     ) -> int:
         """Create an approval request for a given action.
 
@@ -85,6 +92,7 @@ class ApprovalManager:
             action=action,
             status="pending",
             summary=summary,
+            threat_id=threat_id,
             created_at=datetime.utcnow(),
         )
         approval_id = self.db.insert_approval(approval)
@@ -232,6 +240,7 @@ class ResponsePipeline:
         # Threat whose block currently owns each address: {ip: threat_id}. A
         # revert for any other threat must not lift that block.
         self._block_owner: dict[str, int] = {}
+        self._next_rule_check = 0.0
         # Serialises honeypot deployment and teardown.
         self._honeypot_lock = asyncio.Lock()
         # Strong references to fire-and-forget tasks (the loop holds weak ones).
@@ -311,7 +320,7 @@ class ResponsePipeline:
             # A newer block of the same address is in force. Reverting this
             # older one must not lift it: the address stays blocked.
             logger.info(
-                "Not unblocking %s for threat %s: a newer block (threat %s) is in force",
+                "Not unblocking %s for threat %s: an approved or newer block (threat %s) is in force",
                 ip, tid, self._block_owner.get(ip),
             )
             return
@@ -339,13 +348,22 @@ class ResponsePipeline:
             logger.warning("Revert of %s queued; it will be applied by the auto-block loop", ip)
 
     def _superseded(self, ip: str, threat_id: Optional[int]) -> bool:
-        """True when a block recorded for a DIFFERENT threat currently owns ``ip``.
+        """True when an approved block, or one recorded for a DIFFERENT threat, owns ``ip``.
 
-        Ownership is tracked in memory, so after a restart (owner unknown) a
-        revert proceeds as it always did.
+        Ownership by threat is tracked in memory, so after a restart (owner unknown)
+        the revert of a block that nobody approved proceeds as it always did.
         """
+        if self._approved_block(ip):
+            return True
         owner = self._block_owner.get(ip)
         return owner is not None and threat_id is not None and owner != threat_id
+
+    def _approved_block(self, ip: str) -> bool:
+        """Whether an operator approved the block of ``ip`` that is active now."""
+        router = self.router_host or UNMANAGED
+        return any(
+            b.ip == ip and b.blocked_by == "approval" and b.router_name == router for b in self.db.get_blocked_ips()
+        )
 
     def _reopen_threat(self, threat_id: Optional[int]) -> None:
         if threat_id is None:
@@ -367,7 +385,7 @@ class ResponsePipeline:
                     self._pending_reverts.pop(ip, None)
                     continue
                 try:
-                    confirmed = await self.unblock(ip)
+                    confirmed = await self._unblock(ip)
                 except Exception:
                     logger.exception("Revert of provisional block for %s failed", ip)
                     confirmed = False
@@ -449,7 +467,10 @@ class ResponsePipeline:
                 level = check_escalation(self.db, threat.source_ip)
 
                 # If at PROFILED checkpoint, create approval
-                if level == EscalationLevel.PROFILED:
+                if level == EscalationLevel.PROFILED and not any(
+                    a.action == "escalate_to_investigate" and a.profile_id == profile.id
+                    for a in self.db.get_pending_approvals()
+                ):
                     self.approval_manager.create_checkpoint(
                         profile_id=profile.id,
                         action="escalate_to_investigate",
@@ -525,7 +546,8 @@ class ResponsePipeline:
         """Block the source IP of a threat on the router, gated by PolicyEngine.
 
         Returns one of: "blocked" (applied), "pending_approval" (checkpoint created,
-        awaiting operator step-up), "denied" (policy denied), or "failed" (not found
+        awaiting operator step-up), "denied" (policy denied), "recorded_only" (written
+        down, but no router is set up, so nothing is stopped), or "failed" (not found
         or the router rejected the block).
         """
         threat = self.db.get_threat(threat_id)
@@ -549,11 +571,12 @@ class ResponsePipeline:
         if decision.result == "require_approval":
             # Dedupe: the auto-block loop retries an open threat every 60s, so only
             # create a checkpoint if this threat has no pending block_ip approval.
-            # Match the exact summary delimiter ("threat #<id> (") so threat #1
-            # is not treated as pending because threat #15 has a checkpoint.
+            # Older versions stored no threat id: there, match the exact summary
+            # delimiter ("threat #<id> (") so threat #1 is not taken for threat #15.
             marker = f"threat #{threat_id} ("
             already_pending = any(
-                a.action == "block_ip" and marker in (a.summary or "")
+                a.action == "block_ip"
+                and (a.threat_id == threat_id or (a.threat_id is None and marker in (a.summary or "")))
                 for a in self.db.get_pending_approvals()
             )
             if not already_pending:
@@ -564,12 +587,76 @@ class ResponsePipeline:
                     summary=f"Approve blocking {threat.source_ip} for threat #{threat_id} ({threat.threat_type})?",
                     action_class="contain",
                     target={"blocked_ip": threat.source_ip, "threat_id": threat_id},
+                    threat_id=threat_id,
                 )
             return "pending_approval"
 
+        return await self._apply_block(threat, decision)
+
+    async def carry_out(self, approval_id: int) -> str:
+        """Do what an approved request asked for.
+
+        Returns a block_threat result for a block, "escalated" for a raised level, or
+        "confirmed" when the approval only keeps something that is already in place.
+        """
+        approval = self.db.get_approval(approval_id)
+        if approval is None or approval.status != "approved":
+            return "failed"
+
+        if approval.action == "escalate_to_investigate":
+            profile = next((p for p in self.db.get_profiles(limit=-1) if p.id == approval.profile_id), None)
+            if profile is None:
+                return "failed"
+            profile.escalation_level = EscalationLevel.INVESTIGATE
+            self.db.upsert_profile(profile)
+            logger.info("Escalated %s to INVESTIGATE (approval #%d)", profile.ip, approval_id)
+            return "escalated"
+
+        if approval.action in ("block_ip", "confirm_provisional_block_ip"):
+            record = self.approval_manager.approval_queue.get(_unified_approval_key(self.db, approval_id)) or {}
+            threat_id = approval.threat_id or (record.get("target") or {}).get("threat_id")
+            threat = self.db.get_threat(int(threat_id)) if threat_id else None
+            if threat is None or not threat.source_ip:
+                return "failed"
+            if approval.action == "confirm_provisional_block_ip":
+                # From now on the block is an approved one, so no later provisional block can end it.
+                async with self._containment_lock:
+                    if self.db.approve_block(threat.source_ip, self.router_host or UNMANAGED):
+                        return "confirmed"
+                logger.warning("Nothing to confirm: %s is not blocked any more", threat.source_ip)
+                return "failed"
+            # The threat keeps the status "blocked" after an unblock, so look at the block itself.
+            # A provisional block is not enough either: it would still expire.
+            if threat.status == ThreatStatus.blocked and self._approved_block(threat.source_ip):
+                return "blocked" if self.router_host else "recorded_only"
+            decision = self._decide(
+                action="block_ip",
+                action_class="contain",
+                target={"router": self.router_host or UNMANAGED, "blocked_ip": threat.source_ip, "threat_id": threat.id},
+                rationale=f"Approved block of {threat.source_ip}",
+            )
+            if decision.result == "deny":
+                return "denied"
+            return await self._apply_block(threat, None)
+
+        return "confirmed"
+
+    async def _apply_block(self, threat: ThreatEvent, decision: Any) -> str:
+        """Put the block on the router and record it.
+
+        ``decision`` is the policy decision that allowed it, which may make it
+        provisional. None means an operator approved it, so it stays until unblocked.
+        """
+        threat_id = threat.id
+
+        def blocked_by() -> str:
+            # A provisional block must not take the place of an approved one, and then expire.
+            return "approval" if decision is None or self._approved_block(threat.source_ip) else "auto"
+
         if not self.router_host:
-            logger.warning("No router configured for blocking")
-            blocked = BlockedIP(ip=threat.source_ip, router_name="unmanaged", blocked_by="auto")
+            logger.warning("No router is set up: %s is recorded, but nothing blocks it", threat.source_ip)
+            blocked = BlockedIP(ip=threat.source_ip, router_name=UNMANAGED, blocked_by=blocked_by())
+            self.db.unblock_ip(threat.source_ip)  # the new record replaces an earlier one
             self.db.insert_blocked_ip(blocked)
             self.db.update_threat_status(threat_id, ThreatStatus.blocked)
             self._pending_reverts.pop(threat.source_ip, None)
@@ -587,11 +674,13 @@ class ResponsePipeline:
                     self.router_key,
                 )
                 if success:
+                    # Looked up only now: an approval may have come in while this waited.
                     blocked = BlockedIP(
                         ip=threat.source_ip,
                         router_name=self.router_host,
-                        blocked_by="auto",
+                        blocked_by=blocked_by(),
                     )
+                    self.db.unblock_ip(threat.source_ip)  # the new record replaces an earlier one
                     self.db.insert_blocked_ip(blocked)
                     self.db.update_threat_status(threat_id, ThreatStatus.blocked)
                     # This block supersedes any revert still queued for the address.
@@ -601,24 +690,79 @@ class ResponsePipeline:
                 else:
                     logger.error("Failed to block threat #%d: %s", threat_id, threat.source_ip)
 
-        if success and decision.async_approval:
+        if success and decision is not None and decision.async_approval:
             profile = self.db.get_profile_by_ip(threat.source_ip)
-            self.approval_manager.create_checkpoint(
-                profile_id=profile.id if profile and profile.id else 0,
-                action="confirm_provisional_block_ip",
-                summary=(
-                    f"Provisional perimeter block active for {threat.source_ip} (threat #{threat_id}). "
-                    f"Deny or allow TTL expiry to automatically unblock."
-                ),
-                action_class="contain",
-                target={"blocked_ip": threat.source_ip, "threat_id": threat_id},
-                async_containment=True,
-                on_deny=decision.on_deny or "revert",
-                revert_plan={"unblock_ip": threat.source_ip, "threat_id": threat_id},
-                ttl_seconds=decision.ttl_seconds or 86400,
+            state = (
+                "Provisional perimeter block active for"
+                if self.router_host
+                else "No router is set up. Recorded, but not blocked:"
             )
+            revert_plan = {"unblock_ip": threat.source_ip, "threat_id": threat_id}
+            try:
+                self.approval_manager.create_checkpoint(
+                    profile_id=profile.id if profile and profile.id else 0,
+                    action="confirm_provisional_block_ip",
+                    summary=(
+                        f"{state} {threat.source_ip} (threat #{threat_id}). "
+                        f"Deny or allow TTL expiry to automatically unblock."
+                    ),
+                    action_class="contain",
+                    target={"blocked_ip": threat.source_ip, "threat_id": threat_id},
+                    async_containment=True,
+                    on_deny=decision.on_deny or "revert",
+                    revert_plan=revert_plan,
+                    ttl_seconds=decision.ttl_seconds or 86400,
+                    threat_id=threat_id,
+                )
+            except Exception:
+                # Without this record nothing would ever lift the block. The revert
+                # is queued until the router confirms it, like a denied block.
+                logger.exception("No rollback record for %s; removing the block", threat.source_ip)
+                self._revert_provisional_containment({"revert_plan": revert_plan})
+                return "failed"
 
-        return "blocked" if success else "failed"
+        if not success:
+            return "failed"
+        return "blocked" if self.router_host else "recorded_only"
+
+    async def _restore_lost_rules(self) -> None:
+        """Put the block rules back when the router has lost them, as it does on a restart.
+
+        A replaced router, or one with a new address, takes over the blocks of the earlier one.
+        """
+        if not self.router_host or time.monotonic() < self._next_rule_check:
+            return
+        self._next_rule_check = time.monotonic() + RULE_CHECK_SECONDS
+
+        def wanted() -> list[str]:
+            return list(dict.fromkeys(
+                b.ip for b in self.db.get_blocked_ips()
+                if b.router_name != UNMANAGED and b.ip not in self._pending_reverts
+            ))
+
+        router = (self.router_host, self.router_user, self.router_key)
+        checked = wanted()
+        missing = await missing_rules(checked, *router)
+        if missing is None:
+            return
+        in_place = set(checked) - set(missing)
+        for block in self.db.get_blocked_ips():
+            if block.ip in in_place and block.router_name not in (UNMANAGED, self.router_host):
+                self.db.move_block(block.ip, self.router_host)
+        if not missing:
+            return
+        logger.warning("The router no longer holds %d block rule(s); restoring them", len(missing))
+        for ip in missing:
+            # One address at a time, so that a new block or an unblock never waits for the whole list.
+            async with self._containment_lock:
+                if self.policy_engine.export_state().get("frozen"):
+                    return
+                if ip not in wanted():
+                    continue
+                if not await block_ip(ip, *router):
+                    logger.error("The router did not take the rule for %s; trying again later", ip)
+                    return
+                self.db.move_block(ip, self.router_host)
 
     async def unblock(self, ip: str, *, db_ip: Optional[str] = None) -> bool:
         """Unblock an IP address; True only once the unblock is real.
@@ -632,6 +776,12 @@ class ResponsePipeline:
             db_ip: The string the block was stored under, when it differs from
                 ``ip`` (e.g. a non-compressed IPv6 literal). Defaults to ``ip``.
         """
+        # Not while lost rules are being restored, which could put this one back.
+        async with self._containment_lock:
+            return await self._unblock(ip, db_ip=db_ip)
+
+    async def _unblock(self, ip: str, *, db_ip: Optional[str] = None) -> bool:
+        """``unblock`` for a caller that already holds the containment lock."""
         if self.router_host:
             confirmed = await unblock_ip(ip, self.router_host, self.router_user, self.router_key)
             if not confirmed:
@@ -662,7 +812,11 @@ class ResponsePipeline:
                         # Alerts stored by an older version can have a deadline for a home device
                         if threat.id and not threat.home_device:
                             logger.info("Auto-blocking threat #%d (%s)", threat.id, threat.source_ip)
-                            await self.block_threat(threat.id)
+                            try:
+                                await self.block_threat(threat.id)
+                            except Exception:
+                                logger.exception("Could not block threat #%d; going on with the next", threat.id)
+                    await self._restore_lost_rules()
             except Exception as e:
                 logger.error("Auto-block loop error: %s", e)
 
