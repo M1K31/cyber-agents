@@ -84,6 +84,7 @@ for (const command of [
   'nmap 10.0.0.5>out.txt 2>/dev/null',
   'nmap web.target.example.com.',
   'nmap --script-help vuln',
+  'masscan --top-ports 10 10.0.0.5',
   'curl --help all',
   'curl -sSLo out.tar.gz https://web.target.example.com/out.tar.gz',
   'curl -sXPOST -d a=b https://web.target.example.com/ > out.txt',
@@ -165,6 +166,10 @@ for (const command of [
   'echo "a>"&nmap 8.8.8.8',
   'nmap 10.0.0.5 > $(nmap 8.8.8.8)',
   'nmap -iL <(echo 8.8.8.8)',
+  "nmap 10.0.0.5 > >(printf ')'; nmap 8.8.8.8)",
+  'nmap 10.0.0.5 > >(printf \\); nmap 8.8.8.8)',
+  'nmap 10.0.0.5 > >(echo "$(echo ")")"; nmap 8.8.8.8)',
+  'masscan --top-ports 8.8.8.8 10.0.0.5',
   'curl evil.com. https://web.target.example.com/',
   'curl srv-gw https://web.target.example.com/',
 ]) test(`refuses: ${command}`, () => assert.strictEqual(run(command, ACTIVE), 'deny'));

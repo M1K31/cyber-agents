@@ -54,7 +54,7 @@ const VALUE_FLAGS = {
     --version-intensity --stats-every --scanflags`),
   masscan: list(`-p --ports --rate --max-rate --exclude --excludefile -oX -oG -oJ -oL -oB --output-filename --output-format -e
     --adapter --adapter-ip --adapter-port --adapter-mac --source-ip --source-port --router-mac --shard --seed --wait --retries --ttl
-    --http-user-agent --interface --top-ports --connection-timeout --hello --rotate --rotate-dir --rotate-size --pcap-payloads
+    --http-user-agent --interface --connection-timeout --hello --rotate --rotate-dir --rotate-size --pcap-payloads
     --nmap-payloads --http-method --http-url --http-header --capture --nocapture`),
   rustscan: list('-p --ports -r --range -b --batch-size -t --timeout -u --ulimit --scripts --scan-order --tries -e --exclude-ports -x --exclude-addresses'),
   zmap: list(`-p --target-port -o --output-file -r --rate -B --bandwidth -n --max-targets -N --max-results -t --max-runtime -c
@@ -104,6 +104,9 @@ const VALUE_FLAGS = {
     --include-directories --exclude-directories --accept-regex --reject-regex --regex-type --bind-address --prefer-family
     --start-pos --rejected-log --http-user --http-password --local-encoding --remote-encoding --follow-tags --ignore-tags`),
 };
+
+/** Flags that take the next word only when it is a number. */
+const NUMBER_FLAGS = { masscan: ['--top-ports'] };
 
 /** Flags whose next word is a file with targets, for each tool that has one. */
 const LIST_FLAGS = {
@@ -181,10 +184,19 @@ function splitCommands(text) {
   return [...commands.filter((words) => words.length), ...nested.flatMap(splitCommands)];
 }
 
+/** Where the parenthesis at this place closes. Those in quotes or after a backslash do not count. */
 function closingParen(text, open) {
   let depth = 0;
+  let quote = null;
   for (let i = open; i < text.length; i += 1) {
-    if (text[i] === '(') depth += 1;
+    if (text[i] === '\\' && quote !== "'") i += 1;
+    else if (quote !== "'" && text[i] === '$' && text[i + 1] === '(') {
+      const end = closingParen(text, i + 1); // its quotes are its own, also inside "..."
+      if (end === -1) return -1;
+      i = end;
+    } else if (quote) { if (text[i] === quote) quote = null; }
+    else if (text[i] === '"' || text[i] === "'") quote = text[i];
+    else if (text[i] === '(') depth += 1;
     else if (text[i] === ')') { depth -= 1; if (depth === 0) return i; }
   }
   return -1;
@@ -272,6 +284,8 @@ function inspect(tool, words) {
       } catch {
         call.unreadable = `the target list ${file || ''} cannot be read`;
       }
+    } else if ((NUMBER_FLAGS[tool] || []).includes(flag)) {
+      if (inline === undefined && /^\d+$/.test(args[i + 1] || '')) i += 1;
     } else if (valueFlags.has(flag)) {
       if (inline === undefined) i += 1;
     } else if (!arg.startsWith('-') || inline !== undefined) {
