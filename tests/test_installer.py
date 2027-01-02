@@ -164,7 +164,9 @@ def test_registrations_from_before_stay_the_users(tmp_path: Path, monkeypatch: p
     after = json.loads((tmp_path / ".claude/settings.json").read_text())
     assert len(cli._registrations(after["hooks"])) == len(cli._registrations(settings["hooks"])) + 1
     run(monkeypatch, "uninstall", tmp_path)
-    assert tree(tmp_path) == before
+    left = tree(tmp_path)
+    assert {rel: left[rel] for rel in before} == before
+    assert all(rel.startswith("scripts/") or rel == cli.MANIFEST for rel in set(left) - set(before))
 
 
 def test_hooks_that_the_user_adds_or_changes_later_stay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -182,6 +184,19 @@ def test_hooks_that_the_user_adds_or_changes_later_stay(tmp_path: Path, monkeypa
     assert len(cli._registrations(json.loads(path.read_text())["hooks"])) == count
     run(monkeypatch, "uninstall", tmp_path)
     assert json.loads(path.read_text()) == {"hooks": {"PreToolUse": [mine], "Stop": settings["hooks"]["Stop"]}}
+
+    # The scripts of those hooks stay and work; the rest is gone.
+    assert "deny" in ask_scope_hook(tmp_path, "nmap 203.0.113.9")
+    assert {p.name for p in (tmp_path / "scripts/hooks").glob("*.js")} == {
+        "pre-command-scope-check.js",
+        "post-session-sanitize.js",
+    }
+    assert not (tmp_path / ".claude/agents").exists()
+
+    # Without the hooks, a second uninstall removes them. The scope file was edited, so it stays.
+    path.write_text("{}")
+    run(monkeypatch, "uninstall", tmp_path)
+    assert set(tree(tmp_path)) == {".claude/settings.json", "scripts/authorized_scope.json"}
 
 
 def test_unreadable_settings_stop_the_install_before_it_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

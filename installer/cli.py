@@ -310,6 +310,16 @@ def _without_hooks(settings: dict[str, Any], manifest: dict[str, Any]) -> dict[s
     return {**result, "hooks": hooks} if hooks else result
 
 
+def _scripts_in_use(settings: dict[str, Any], files: dict[str, str]) -> set[str]:
+    """Installed files that the hooks in these settings need: their scripts, and what those load."""
+    commands = [hook.get("command", "") for _, _, hook in _registrations(settings.get("hooks", {}))]
+    scripts = {rel for _, rel in _component_files("hooks") if any(rel in command for command in commands)}
+    if not scripts:
+        return set()
+    shared = {rel for rel in files if rel.startswith("scripts/hooks/lib/")}
+    return (scripts | shared | {"scripts/authorized_scope.json"}) & set(files)
+
+
 def install_hooks(target: Path, manifest: dict[str, Any]) -> None:
     """Register the hooks in .claude/settings.json, next to any the project already has."""
     text = (HARNESS_ROOT / "hooks" / "hooks.json").read_text()
@@ -523,10 +533,12 @@ def cmd_uninstall(args: argparse.Namespace) -> None:
     settings = _read_json(target / SETTINGS)
     config = _read_json(target / MCP_FILE)
 
+    # Hooks that the user set up stay, so the scripts they run stay too.
+    in_use = _scripts_in_use(_without_hooks(settings, manifest), manifest["files"])
     removed = 0
     for rel, sha in manifest["files"].items():
         path = target / rel
-        if not path.is_file():
+        if not path.is_file() or rel in in_use:
             continue
         if _digest(path) != sha:
             log(f"{rel}: has your changes, kept", "skip")
@@ -537,10 +549,6 @@ def cmd_uninstall(args: argparse.Namespace) -> None:
     if manifest["hooks"] and settings:
         _write_or_remove(target, SETTINGS, _without_hooks(settings, manifest))
         log(f"{SETTINGS}: hooks removed", "ok")
-        scripts = {hook["command"] for _, _, hook in manifest["hooks"]}
-        for event, _, hook in _registrations(_read_json(target / SETTINGS).get("hooks", {})):
-            if hook.get("command") in scripts:
-                log(f"{SETTINGS}: a {event} hook that you set up still runs {hook['command']}", "err")
     if manifest["mcp"] and config:
         servers = {n: e for n, e in config.get("mcpServers", {}).items() if manifest["mcp"].get(n) != e}
         rest = {k: v for k, v in config.items() if k != "mcpServers"}
@@ -555,6 +563,14 @@ def cmd_uninstall(args: argparse.Namespace) -> None:
         else:
             log("CLAUDE.md: the harness section has your changes, kept", "skip")
     (target / MANIFEST).unlink(missing_ok=True)
+    if in_use:
+        # Remembered, so that a later uninstall can remove them.
+        left = {rel: sha for rel, sha in manifest["files"].items() if rel in in_use}
+        _save_manifest(target, {"files": left, "hooks": [], "mcp": {}, "claude_md_section": ""})
+        log(f"Hooks that you set up in {SETTINGS} still run these files, so they stay:", "err")
+        for rel in sorted(in_use):
+            log(f"  {rel}")
+        log("To remove them, delete those hooks and run uninstall again.")
 
     print(f"\nRemoved {removed} files. The vault/ folder and its data were kept.")
     for backup in sorted(target.rglob(f"*{BACKUP_SUFFIX}*")):
