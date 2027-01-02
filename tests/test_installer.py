@@ -1,5 +1,7 @@
 """The installer puts files where Claude Code reads them, and uninstall leaves the user's own alone."""
+
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -48,20 +50,33 @@ def test_install_uses_the_places_claude_code_reads(tmp_path: Path, monkeypatch: 
     assert set(json.loads((tmp_path / ".mcp.json").read_text())["mcpServers"]) == {"aegissiem", "ecosystem"}
 
 
-def test_installed_scope_hook_blocks_an_out_of_scope_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    run(monkeypatch, "install", tmp_path)
+def ask_scope_hook(tmp_path: Path, command_line: str) -> str:
+    """What the installed scope check prints for a command, while the engagement is running."""
+    scope_file = tmp_path / "scripts/authorized_scope.json"
+    scope = json.loads(scope_file.read_text())
+    scope["engagement"].update(start_date="2000-01-01T00:00:00Z", end_date="2999-12-31T23:59:59Z")
+    scope["testing_hours"] = None
+    scope_file.write_text(json.dumps(scope))
     settings = json.loads((tmp_path / ".claude/settings.json").read_text())
     command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
-    call = {"tool_name": "Bash", "tool_input": {"command": "nmap 203.0.113.9"}}
-    result = subprocess.run(
+    call = {"tool_name": "Bash", "tool_input": {"command": command_line}}
+    return subprocess.run(
         command,
         shell=True,
         input=json.dumps(call),
         capture_output=True,
         text=True,
-        env={"PATH": __import__("os").environ["PATH"], "CLAUDE_PROJECT_DIR": str(tmp_path)},
-    )
-    assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+        check=True,
+        env={"PATH": os.environ["PATH"], "CLAUDE_PROJECT_DIR": str(tmp_path)},
+    ).stdout
+
+
+def test_installed_scope_hook_checks_the_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run(monkeypatch, "install", tmp_path)
+    output = json.loads(ask_scope_hook(tmp_path, "nmap 203.0.113.9"))["hookSpecificOutput"]
+    assert output["permissionDecision"] == "deny"
+    assert "203.0.113.9 is not inside an authorized IP range" in output["permissionDecisionReason"]
+    assert ask_scope_hook(tmp_path, "nmap 10.0.0.5") == ""
 
 
 def test_install_then_uninstall_gives_back_the_same_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -120,6 +135,34 @@ def test_an_identical_file_from_before_stays_the_users(tmp_path: Path, monkeypat
     monkeypatch.setattr(cli, "_legacy_files", lambda target: {})
     before = tree(tmp_path)
     run(monkeypatch, "install", tmp_path)
+    run(monkeypatch, "uninstall", tmp_path)
+    assert tree(tmp_path) == before
+
+
+def test_registrations_from_before_stay_the_users(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run(monkeypatch, "install", tmp_path)
+    settings = json.loads((tmp_path / ".claude/settings.json").read_text())
+    config = (tmp_path / ".mcp.json").read_text()
+    run(monkeypatch, "uninstall", tmp_path)
+
+    # The user registered one hook as it is, and the same script once more for another tool.
+    mine = settings["hooks"]["PreToolUse"][0]
+    mine["hooks"][0]["timeout"] = 99
+    other = {
+        "matcher": "Write",
+        "hooks": [{"type": "command", "command": settings["hooks"]["Stop"][0]["hooks"][0]["command"]}],
+    }
+    (tmp_path / ".claude").mkdir(exist_ok=True)
+    (tmp_path / ".claude/settings.json").write_text(
+        json.dumps({"hooks": {"PreToolUse": [mine, other]}}, indent=2) + "\n"
+    )
+    (tmp_path / ".mcp.json").write_text(config)
+    before = tree(tmp_path)
+
+    run(monkeypatch, "install", tmp_path)
+    run(monkeypatch, "install", tmp_path)
+    after = json.loads((tmp_path / ".claude/settings.json").read_text())
+    assert len(cli._registrations(after["hooks"])) == len(cli._registrations(settings["hooks"])) + 1
     run(monkeypatch, "uninstall", tmp_path)
     assert tree(tmp_path) == before
 

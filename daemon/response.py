@@ -609,7 +609,11 @@ class ResponsePipeline:
             threat = self.db.get_threat(int(threat_id)) if threat_id else None
             if threat is None or not threat.source_ip:
                 return "failed"
-            if threat.status == ThreatStatus.blocked:
+            # The threat keeps the status "blocked" after an unblock, so look at the block itself.
+            active = [b for b in self.db.get_blocked_ips() if b.ip == threat.source_ip]
+            if active and not self.router_host:
+                return "recorded_only"
+            if any(b.router_name != UNMANAGED for b in active):
                 return "blocked"
             decision = self._decide(
                 action="block_ip",
@@ -651,6 +655,7 @@ class ResponsePipeline:
                     self.router_key,
                 )
                 if success:
+                    self.db.unblock_ip(threat.source_ip)  # closes a record from when there was no router
                     blocked = BlockedIP(
                         ip=threat.source_ip,
                         router_name=self.router_host,
@@ -720,6 +725,8 @@ class ResponsePipeline:
         for ip in missing:
             # One address at a time, so that a new block or an unblock never waits for the whole list.
             async with self._containment_lock:
+                if self.policy_engine.export_state().get("frozen"):
+                    return
                 if ip in wanted() and not await block_ip(ip, *router):
                     logger.error("The router did not take the rule for %s; trying again later", ip)
                     return

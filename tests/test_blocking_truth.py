@@ -115,6 +115,44 @@ def test_an_approval_does_not_claim_success_when_the_router_is_down(db, router, 
     assert db.get_threat(threat_id).status == ThreatStatus.open
 
 
+def test_an_old_approval_blocks_again_after_an_unblock(db, router, monkeypatch):
+    pipeline = ResponsePipeline(db=db, router_host="192.0.2.1")
+    monkeypatch.setattr(pipeline, "_decide", decide("require_approval"))
+    threat_id = add_threat(db)
+    asyncio.run(pipeline.block_threat(threat_id))
+    (approval,) = db.get_pending_approvals()
+    pipeline.approval_manager.approve(approval.id)
+    assert asyncio.run(pipeline.carry_out(approval.id)) == "blocked"
+    assert asyncio.run(pipeline.unblock(IP))
+    assert router.rules == set()
+    assert asyncio.run(pipeline.carry_out(approval.id)) == "blocked"
+    assert router.rules == {IP}
+
+
+def test_an_approval_enforces_a_block_that_was_only_recorded(db, router, monkeypatch):
+    pipeline = ResponsePipeline(db=db)
+    threat_id = add_threat(db)
+    monkeypatch.setattr(pipeline, "_decide", decide("require_approval"))
+    asyncio.run(pipeline.block_threat(threat_id))
+    (approval,) = db.get_pending_approvals()
+    pipeline.approval_manager.approve(approval.id)
+    assert asyncio.run(pipeline.carry_out(approval.id)) == "recorded_only"
+    assert asyncio.run(pipeline.carry_out(approval.id)) == "recorded_only"
+    pipeline.router_host = "192.0.2.1"
+    assert asyncio.run(pipeline.carry_out(approval.id)) == "blocked"
+    assert [b.router_name for b in db.get_blocked_ips()] == ["192.0.2.1"]
+
+
+def test_a_freeze_stops_rules_from_being_restored(db, router, monkeypatch):
+    pipeline = ResponsePipeline(db=db, router_host="192.0.2.1")
+    for ip in (IP, "203.0.113.9"):
+        db.insert_blocked_ip(BlockedIP(ip=ip, router_name="192.0.2.1"))
+    frozen = iter([False, True])
+    monkeypatch.setattr(pipeline.policy_engine, "export_state", lambda: {"frozen": next(frozen)})
+    asyncio.run(pipeline._restore_lost_rules())
+    assert len(router.rules) == 1
+
+
 def test_a_request_that_was_not_approved_is_not_carried_out(db, router, monkeypatch):
     pipeline = ResponsePipeline(db=db, router_host="192.0.2.1")
     monkeypatch.setattr(pipeline, "_decide", decide("require_approval"))

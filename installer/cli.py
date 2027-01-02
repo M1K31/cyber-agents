@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+
 def _find_harness_root() -> Path:
     """Locate the harness root directory containing agents/, skills/, etc."""
     # 1. Editable install or direct run: parent.parent has agents/
@@ -145,16 +146,31 @@ PROFILES = {
     "ai-survival": {
         "description": "AI-for-Survival: Claude Code agents for LLM management + knowledge base",
         "components": [
-            "agents", "skills", "commands", "rules", "contexts",
-            "hooks", "mcp-configs", "mcp-servers", "scripts",
+            "agents",
+            "skills",
+            "commands",
+            "rules",
+            "contexts",
+            "hooks",
+            "mcp-configs",
+            "mcp-servers",
+            "scripts",
         ],
         "claude_md_template": "ai-survival",
     },
     "loganalysis": {
         "description": "LogAnalysis/AegisSIEM: Daemon + Claude Code agents for threat detection",
         "components": [
-            "agents", "skills", "commands", "rules", "contexts",
-            "hooks", "mcp-configs", "mcp-servers", "dashboard", "scripts",
+            "agents",
+            "skills",
+            "commands",
+            "rules",
+            "contexts",
+            "hooks",
+            "mcp-configs",
+            "mcp-servers",
+            "dashboard",
+            "scripts",
         ],
         "claude_md_template": "loganalysis",
     },
@@ -184,7 +200,7 @@ def _component_files(name: str) -> list[tuple[Path, str]]:
 
 def _load_manifest(target: Path) -> dict[str, Any]:
     """What the installer put into the project: files with checksums, hooks and MCP servers."""
-    manifest: dict[str, Any] = {"files": {}, "hooks": [], "mcp": {}, "claude_md_section": ""}
+    manifest: dict[str, Any] = {"files": {}, "hooks": [], "own_hooks": [], "mcp": {}, "claude_md_section": ""}
     path = target / MANIFEST
     if path.exists():
         manifest.update(json.loads(path.read_text()))
@@ -268,13 +284,28 @@ def _hook_commands(entries: list[dict[str, Any]]) -> list[str]:
     return [h.get("command", "") for entry in entries for h in entry.get("hooks", [])]
 
 
-def _without_hooks(settings: dict[str, Any], commands: list[str]) -> dict[str, Any]:
-    """The same settings without the hooks that run one of these commands."""
+def _registrations(hooks: dict[str, Any]) -> list[list[str]]:
+    """Every registered hook as [event, matcher, command]."""
+    return [
+        [event, e.get("matcher", ""), c]
+        for event, entries in hooks.items()
+        for e in entries
+        for c in _hook_commands([e])
+    ]
+
+
+def _without_hooks(settings: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
+    """The same settings without the hooks that the installer added."""
     hooks: dict[str, Any] = {}
     for event, entries in settings.get("hooks", {}).items():
         kept = []
         for entry in entries:
-            left = [h for h in entry.get("hooks", []) if h.get("command") not in commands]
+            left = [
+                h
+                for h in entry.get("hooks", [])
+                if h.get("command") not in manifest["hooks"]
+                or [event, entry.get("matcher", ""), h["command"]] in manifest["own_hooks"]
+            ]
             if left or not entry.get("hooks"):
                 kept.append({**entry, "hooks": left})
         if kept:
@@ -287,15 +318,22 @@ def install_hooks(target: Path, manifest: dict[str, Any]) -> None:
     """Register the hooks in .claude/settings.json, next to any the project already has."""
     text = (HARNESS_ROOT / "hooks" / "hooks.json").read_text()
     ours = json.loads(text.replace("${CLAUDE_PLUGIN_ROOT}", "$CLAUDE_PROJECT_DIR"))["hooks"]
-    commands = [c for entries in ours.values() for c in _hook_commands(entries)]
-
     path = target / SETTINGS
-    settings = _without_hooks(_read_json(path), commands + manifest["hooks"])
+    settings = _without_hooks(_read_json(path), manifest)
+    existing = _registrations(settings.get("hooks", {}))
+    added: dict[str, Any] = {}
     for event, entries in ours.items():
+        for entry in entries:
+            new = [h for h in entry["hooks"] if [event, entry.get("matcher", ""), h["command"]] not in existing]
+            if new:
+                added.setdefault(event, []).append({**entry, "hooks": new})
+    for event, entries in added.items():
         settings.setdefault("hooks", {}).setdefault(event, []).extend(entries)
     _write_json(path, settings)
-    manifest["hooks"] = commands
-    log(f"{SETTINGS}: {len(commands)} hooks registered", "ok")
+    manifest["hooks"] = [command for _, _, command in _registrations(added)]
+    # Registrations that were there before stay the user's, also when they run the same script.
+    manifest["own_hooks"] = [r for r in existing if r[2] in manifest["hooks"]]
+    log(f"{SETTINGS}: {len(_registrations(ours))} hooks registered", "ok")
 
 
 def install_mcp(target: Path, manifest: dict[str, Any]) -> None:
@@ -309,8 +347,9 @@ def install_mcp(target: Path, manifest: dict[str, Any]) -> None:
             "command": f"${{CYBER_HARNESS_PYTHON:-{sys.executable}}}",
             "args": [f"${{CLAUDE_PROJECT_DIR:-.}}/mcp-servers/{name}-server.py"],
         }
-        if name in servers and servers[name] not in (entry, manifest["mcp"].get(name)):
-            log(f"{MCP_FILE}: {name} is already set up differently, kept", "skip")
+        if name in servers and servers[name] != manifest["mcp"].get(name):
+            how = "already set up" if servers[name] == entry else "already set up differently, kept"
+            log(f"{MCP_FILE}: {name} is {how}", "skip")
             continue
         servers[name] = manifest["mcp"][name] = entry
         log(f"{MCP_FILE}: {name}", "ok")
@@ -501,7 +540,7 @@ def cmd_uninstall(args: argparse.Namespace) -> None:
         removed += 1
 
     if manifest["hooks"] and settings:
-        _write_or_remove(target, SETTINGS, _without_hooks(settings, manifest["hooks"]))
+        _write_or_remove(target, SETTINGS, _without_hooks(settings, manifest))
         log(f"{SETTINGS}: hooks removed", "ok")
     if manifest["mcp"] and config:
         servers = {n: e for n, e in config.get("mcpServers", {}).items() if manifest["mcp"].get(n) != e}
@@ -540,13 +579,15 @@ def main():
     p_install = sub.add_parser("install", help="Install harness into a project")
     p_install.add_argument("target", help="Target project directory")
     p_install.add_argument(
-        "--profile", "-p",
+        "--profile",
+        "-p",
         choices=list(PROFILES.keys()),
         default="full",
         help="Installation profile (default: full)",
     )
     p_install.add_argument(
-        "--force", "-f",
+        "--force",
+        "-f",
         action="store_true",
         help="Overwrite existing files",
     )
