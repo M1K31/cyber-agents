@@ -174,7 +174,9 @@ def test_an_approved_block_outlives_a_provisional_one(db, router, monkeypatch, s
 
 
 @pytest.mark.parametrize("with_router", [True, False])
-def test_a_confirmed_block_outlives_a_later_provisional_one(db, router, monkeypatch, with_router):
+def test_a_confirmed_block_outlives_a_later_provisional_one(
+    db: Database, router: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, with_router: bool
+) -> None:
     pipeline = ResponsePipeline(db=db, router_host="192.0.2.1" if with_router else "")
     monkeypatch.setattr(pipeline, "_decide", decide("allow_and_notify", async_approval=True))
     asyncio.run(pipeline.block_threat(add_threat(db)))
@@ -189,7 +191,9 @@ def test_a_confirmed_block_outlives_a_later_provisional_one(db, router, monkeypa
     assert router.rules == ({IP} if with_router else set())
 
 
-def test_a_block_that_is_gone_cannot_be_confirmed(db, router, monkeypatch):
+def test_a_block_that_is_gone_cannot_be_confirmed(
+    db: Database, router: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
     pipeline = ResponsePipeline(db=db, router_host="192.0.2.1")
     monkeypatch.setattr(pipeline, "_decide", decide("allow_and_notify", async_approval=True))
     asyncio.run(pipeline.block_threat(add_threat(db)))
@@ -199,23 +203,41 @@ def test_a_block_that_is_gone_cannot_be_confirmed(db, router, monkeypatch):
     assert asyncio.run(pipeline.carry_out(approval.id)) == "failed"
 
 
-def test_an_approval_during_an_automatic_block_is_kept(db, router, monkeypatch):
+def test_an_approval_during_an_automatic_block_is_kept(
+    db: Database, router: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
     pipeline = ResponsePipeline(db=db, router_host="192.0.2.1")
     approved, automatic = db.get_threat(add_threat(db)), db.get_threat(add_threat(db))
 
-    async def slow(ip, *a):
+    async def slow(ip: str, *a: str) -> bool:
         await asyncio.sleep(0.01)
         router.rules.add(ip)
         return True
 
     monkeypatch.setattr(response, "block_ip", slow)
 
-    async def scenario():
+    async def scenario() -> None:
         provisional = decide("allow_and_notify", async_approval=True)()
         await asyncio.gather(pipeline._apply_block(approved, None), pipeline._apply_block(automatic, provisional))
 
     asyncio.run(scenario())
     assert [b.blocked_by for b in db.get_blocked_ips()] == ["approval"]
+
+
+@pytest.mark.parametrize("already_there", [True, False])
+def test_a_new_router_takes_over_the_blocks(db: Database, router: SimpleNamespace, already_there: bool) -> None:
+    db.insert_blocked_ip(BlockedIP(ip=IP, router_name="192.0.2.1", blocked_by="approval"))
+    db.insert_blocked_ip(BlockedIP(ip="203.0.113.10", router_name=response.UNMANAGED))
+    if already_there:
+        router.rules.add(IP)
+    pipeline = ResponsePipeline(db=db, router_host="192.0.2.2")
+    asyncio.run(pipeline._restore_lost_rules())
+    assert router.rules == {IP}
+    assert pipeline._approved_block(IP)
+    assert {b.ip: b.router_name for b in db.get_blocked_ips()} == {
+        IP: "192.0.2.2",
+        "203.0.113.10": response.UNMANAGED,
+    }
 
 
 def test_a_freeze_stops_rules_from_being_restored(db, router, monkeypatch):

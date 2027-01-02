@@ -726,7 +726,10 @@ class ResponsePipeline:
         return "blocked" if self.router_host else "recorded_only"
 
     async def _restore_lost_rules(self) -> None:
-        """Put the block rules back when the router has lost them, as it does on a restart."""
+        """Put the block rules back when the router has lost them, as it does on a restart.
+
+        A replaced router, or one with a new address, takes over the blocks of the earlier one.
+        """
         if not self.router_host or time.monotonic() < self._next_rule_check:
             return
         self._next_rule_check = time.monotonic() + RULE_CHECK_SECONDS
@@ -738,7 +741,14 @@ class ResponsePipeline:
             ))
 
         router = (self.router_host, self.router_user, self.router_key)
-        missing = await missing_rules(wanted(), *router)
+        checked = wanted()
+        missing = await missing_rules(checked, *router)
+        if missing is None:
+            return
+        in_place = set(checked) - set(missing)
+        for block in self.db.get_blocked_ips():
+            if block.ip in in_place and block.router_name not in (UNMANAGED, self.router_host):
+                self.db.move_block(block.ip, self.router_host)
         if not missing:
             return
         logger.warning("The router no longer holds %d block rule(s); restoring them", len(missing))
@@ -747,9 +757,12 @@ class ResponsePipeline:
             async with self._containment_lock:
                 if self.policy_engine.export_state().get("frozen"):
                     return
-                if ip in wanted() and not await block_ip(ip, *router):
+                if ip not in wanted():
+                    continue
+                if not await block_ip(ip, *router):
                     logger.error("The router did not take the rule for %s; trying again later", ip)
                     return
+                self.db.move_block(ip, self.router_host)
 
     async def unblock(self, ip: str, *, db_ip: Optional[str] = None) -> bool:
         """Unblock an IP address; True only once the unblock is real.

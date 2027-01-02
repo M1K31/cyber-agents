@@ -388,6 +388,13 @@ class Database:
         self.conn.commit()
         return cur.rowcount > 0
 
+    def move_block(self, ip: str, router_name: str) -> None:
+        """Record that the active block of ``ip`` is now on this router. Who approved it stays as it is."""
+        self.conn.execute(
+            "UPDATE blocked_ips SET router_name = ? WHERE ip = ? AND unblocked_at IS NULL", (router_name, ip)
+        )
+        self.conn.commit()
+
     def _row_to_blocked(self, row: sqlite3.Row) -> BlockedIP:
         return BlockedIP(
             id=row["id"],
