@@ -184,12 +184,21 @@ function splitCommands(text) {
   return [...commands.filter((words) => words.length), ...nested.flatMap(splitCommands)];
 }
 
-/** Where the parenthesis at this place closes. Those in quotes or after a backslash do not count. */
+/** Where the parenthesis at this place closes. Those in quotes, in comments or after a backslash do not count. */
 function closingParen(text, open) {
   let depth = 0;
   let quote = null;
+  let wordStart = true; // a "#" begins a comment only here
   for (let i = open; i < text.length; i += 1) {
-    if (text[i] === '\\' && quote !== "'") i += 1;
+    const first = wordStart;
+    if (text[i] === '\\' && text[i + 1] === '\n' && quote !== "'") { i += 1; continue; } // one long line
+    wordStart = !quote && /[\s;|&()<>]/.test(text[i]);
+    if (text[i] === '#' && first && !quote) {
+      const end = text.indexOf('\n', i);
+      if (end === -1) return -1;
+      i = end;
+      wordStart = true;
+    } else if (text[i] === '\\' && quote !== "'") i += 1;
     else if (quote !== "'" && text[i] === '$' && text[i + 1] === '(') {
       const end = closingParen(text, i + 1); // its quotes are its own, also inside "..."
       if (end === -1) return -1;
