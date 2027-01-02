@@ -173,6 +173,51 @@ def test_an_approved_block_outlives_a_provisional_one(db, router, monkeypatch, s
     assert db.get_threat(wanted).status == ThreatStatus.blocked
 
 
+@pytest.mark.parametrize("with_router", [True, False])
+def test_a_confirmed_block_outlives_a_later_provisional_one(db, router, monkeypatch, with_router):
+    pipeline = ResponsePipeline(db=db, router_host="192.0.2.1" if with_router else "")
+    monkeypatch.setattr(pipeline, "_decide", decide("allow_and_notify", async_approval=True))
+    asyncio.run(pipeline.block_threat(add_threat(db)))
+    (approval,) = db.get_pending_approvals()
+    assert pipeline.approval_manager.approve(approval.id)
+    assert asyncio.run(pipeline.carry_out(approval.id)) == "confirmed"
+    later = add_threat(db)
+    asyncio.run(pipeline.block_threat(later))
+    pipeline._revert_provisional_containment({"revert_plan": {"unblock_ip": IP, "threat_id": later}})
+    asyncio.run(pipeline._retry_pending_reverts())
+    assert [b.blocked_by for b in db.get_blocked_ips()] == ["approval"]
+    assert router.rules == ({IP} if with_router else set())
+
+
+def test_a_block_that_is_gone_cannot_be_confirmed(db, router, monkeypatch):
+    pipeline = ResponsePipeline(db=db, router_host="192.0.2.1")
+    monkeypatch.setattr(pipeline, "_decide", decide("allow_and_notify", async_approval=True))
+    asyncio.run(pipeline.block_threat(add_threat(db)))
+    (approval,) = db.get_pending_approvals()
+    assert asyncio.run(pipeline.unblock(IP))
+    pipeline.approval_manager.approve(approval.id)
+    assert asyncio.run(pipeline.carry_out(approval.id)) == "failed"
+
+
+def test_an_approval_during_an_automatic_block_is_kept(db, router, monkeypatch):
+    pipeline = ResponsePipeline(db=db, router_host="192.0.2.1")
+    approved, automatic = db.get_threat(add_threat(db)), db.get_threat(add_threat(db))
+
+    async def slow(ip, *a):
+        await asyncio.sleep(0.01)
+        router.rules.add(ip)
+        return True
+
+    monkeypatch.setattr(response, "block_ip", slow)
+
+    async def scenario():
+        provisional = decide("allow_and_notify", async_approval=True)()
+        await asyncio.gather(pipeline._apply_block(approved, None), pipeline._apply_block(automatic, provisional))
+
+    asyncio.run(scenario())
+    assert [b.blocked_by for b in db.get_blocked_ips()] == ["approval"]
+
+
 def test_a_freeze_stops_rules_from_being_restored(db, router, monkeypatch):
     pipeline = ResponsePipeline(db=db, router_host="192.0.2.1")
     for ip in (IP, "203.0.113.9"):

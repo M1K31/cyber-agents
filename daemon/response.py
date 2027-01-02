@@ -612,11 +612,18 @@ class ResponsePipeline:
             logger.info("Escalated %s to INVESTIGATE (approval #%d)", profile.ip, approval_id)
             return "escalated"
 
-        if approval.action == "block_ip":
+        if approval.action in ("block_ip", "confirm_provisional_block_ip"):
             record = self.approval_manager.approval_queue.get(_unified_approval_key(self.db, approval_id)) or {}
             threat_id = approval.threat_id or (record.get("target") or {}).get("threat_id")
             threat = self.db.get_threat(int(threat_id)) if threat_id else None
             if threat is None or not threat.source_ip:
+                return "failed"
+            if approval.action == "confirm_provisional_block_ip":
+                # From now on the block is an approved one, so no later provisional block can end it.
+                async with self._containment_lock:
+                    if self.db.approve_block(threat.source_ip, self.router_host or UNMANAGED):
+                        return "confirmed"
+                logger.warning("Nothing to confirm: %s is not blocked any more", threat.source_ip)
                 return "failed"
             # The threat keeps the status "blocked" after an unblock, so look at the block itself.
             # A provisional block is not enough either: it would still expire.
@@ -641,13 +648,15 @@ class ResponsePipeline:
         provisional. None means an operator approved it, so it stays until unblocked.
         """
         threat_id = threat.id
-        # A provisional block must not take the place of an approved one, and then expire.
-        approved = decision is None or self._approved_block(threat.source_ip)
-        blocked_by = "approval" if approved else "auto"
+
+        def blocked_by() -> str:
+            # A provisional block must not take the place of an approved one, and then expire.
+            return "approval" if decision is None or self._approved_block(threat.source_ip) else "auto"
+
         if not self.router_host:
             logger.warning("No router is set up: %s is recorded, but nothing blocks it", threat.source_ip)
+            blocked = BlockedIP(ip=threat.source_ip, router_name=UNMANAGED, blocked_by=blocked_by())
             self.db.unblock_ip(threat.source_ip)  # the new record replaces an earlier one
-            blocked = BlockedIP(ip=threat.source_ip, router_name=UNMANAGED, blocked_by=blocked_by)
             self.db.insert_blocked_ip(blocked)
             self.db.update_threat_status(threat_id, ThreatStatus.blocked)
             self._pending_reverts.pop(threat.source_ip, None)
@@ -665,12 +674,13 @@ class ResponsePipeline:
                     self.router_key,
                 )
                 if success:
-                    self.db.unblock_ip(threat.source_ip)  # the new record replaces an earlier one
+                    # Looked up only now: an approval may have come in while this waited.
                     blocked = BlockedIP(
                         ip=threat.source_ip,
                         router_name=self.router_host,
-                        blocked_by=blocked_by,
+                        blocked_by=blocked_by(),
                     )
+                    self.db.unblock_ip(threat.source_ip)  # the new record replaces an earlier one
                     self.db.insert_blocked_ip(blocked)
                     self.db.update_threat_status(threat_id, ThreatStatus.blocked)
                     # This block supersedes any revert still queued for the address.

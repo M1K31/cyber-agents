@@ -379,6 +379,15 @@ class Database:
         )
         self.conn.commit()
 
+    def approve_block(self, ip: str, router_name: str) -> bool:
+        """Mark the active block of ``ip`` on this router as approved. False when there is none."""
+        cur = self.conn.execute(
+            "UPDATE blocked_ips SET blocked_by = 'approval' WHERE ip = ? AND router_name = ? AND unblocked_at IS NULL",
+            (ip, router_name),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
     def _row_to_blocked(self, row: sqlite3.Row) -> BlockedIP:
         return BlockedIP(
             id=row["id"],
