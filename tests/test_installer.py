@@ -167,6 +167,23 @@ def test_registrations_from_before_stay_the_users(tmp_path: Path, monkeypatch: p
     assert tree(tmp_path) == before
 
 
+def test_hooks_that_the_user_adds_or_changes_later_stay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run(monkeypatch, "install", tmp_path)
+    path = tmp_path / ".claude/settings.json"
+    settings = json.loads(path.read_text())
+    settings["hooks"]["Stop"][0]["hooks"][0]["timeout"] = 99
+    script = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    mine = {"matcher": "Write", "hooks": [{"type": "command", "command": script}]}
+    settings["hooks"]["PreToolUse"].append(mine)
+    path.write_text(json.dumps(settings))
+    count = len(cli._registrations(settings["hooks"]))
+
+    run(monkeypatch, "install", tmp_path)
+    assert len(cli._registrations(json.loads(path.read_text())["hooks"])) == count
+    run(monkeypatch, "uninstall", tmp_path)
+    assert json.loads(path.read_text()) == {"hooks": {"PreToolUse": [mine], "Stop": settings["hooks"]["Stop"]}}
+
+
 def test_unreadable_settings_stop_the_install_before_it_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / ".claude").mkdir()
     (tmp_path / ".claude/settings.json").write_text("{ broken")

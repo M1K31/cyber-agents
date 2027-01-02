@@ -320,7 +320,7 @@ class ResponsePipeline:
             # A newer block of the same address is in force. Reverting this
             # older one must not lift it: the address stays blocked.
             logger.info(
-                "Not unblocking %s for threat %s: a newer block (threat %s) is in force",
+                "Not unblocking %s for threat %s: an approved or newer block (threat %s) is in force",
                 ip, tid, self._block_owner.get(ip),
             )
             return
@@ -348,13 +348,22 @@ class ResponsePipeline:
             logger.warning("Revert of %s queued; it will be applied by the auto-block loop", ip)
 
     def _superseded(self, ip: str, threat_id: Optional[int]) -> bool:
-        """True when a block recorded for a DIFFERENT threat currently owns ``ip``.
+        """True when an approved block, or one recorded for a DIFFERENT threat, owns ``ip``.
 
-        Ownership is tracked in memory, so after a restart (owner unknown) a
-        revert proceeds as it always did.
+        Ownership by threat is tracked in memory, so after a restart (owner unknown)
+        the revert of a block that nobody approved proceeds as it always did.
         """
+        if self._approved_block(ip):
+            return True
         owner = self._block_owner.get(ip)
         return owner is not None and threat_id is not None and owner != threat_id
+
+    def _approved_block(self, ip: str) -> bool:
+        """Whether an operator approved the block of ``ip`` that is active now."""
+        router = self.router_host or UNMANAGED
+        return any(
+            b.ip == ip and b.blocked_by == "approval" and b.router_name == router for b in self.db.get_blocked_ips()
+        )
 
     def _reopen_threat(self, threat_id: Optional[int]) -> None:
         if threat_id is None:
@@ -610,11 +619,9 @@ class ResponsePipeline:
             if threat is None or not threat.source_ip:
                 return "failed"
             # The threat keeps the status "blocked" after an unblock, so look at the block itself.
-            active = [b for b in self.db.get_blocked_ips() if b.ip == threat.source_ip]
-            if active and not self.router_host:
-                return "recorded_only"
-            if any(b.router_name != UNMANAGED for b in active):
-                return "blocked"
+            # A provisional block is not enough either: it would still expire.
+            if threat.status == ThreatStatus.blocked and self._approved_block(threat.source_ip):
+                return "blocked" if self.router_host else "recorded_only"
             decision = self._decide(
                 action="block_ip",
                 action_class="contain",
@@ -634,9 +641,12 @@ class ResponsePipeline:
         provisional. None means an operator approved it, so it stays until unblocked.
         """
         threat_id = threat.id
-        blocked_by = "auto" if decision is not None else "approval"
+        # A provisional block must not take the place of an approved one, and then expire.
+        approved = decision is None or self._approved_block(threat.source_ip)
+        blocked_by = "approval" if approved else "auto"
         if not self.router_host:
             logger.warning("No router is set up: %s is recorded, but nothing blocks it", threat.source_ip)
+            self.db.unblock_ip(threat.source_ip)  # the new record replaces an earlier one
             blocked = BlockedIP(ip=threat.source_ip, router_name=UNMANAGED, blocked_by=blocked_by)
             self.db.insert_blocked_ip(blocked)
             self.db.update_threat_status(threat_id, ThreatStatus.blocked)
@@ -655,7 +665,7 @@ class ResponsePipeline:
                     self.router_key,
                 )
                 if success:
-                    self.db.unblock_ip(threat.source_ip)  # closes a record from when there was no router
+                    self.db.unblock_ip(threat.source_ip)  # the new record replaces an earlier one
                     blocked = BlockedIP(
                         ip=threat.source_ip,
                         router_name=self.router_host,

@@ -200,7 +200,7 @@ def _component_files(name: str) -> list[tuple[Path, str]]:
 
 def _load_manifest(target: Path) -> dict[str, Any]:
     """What the installer put into the project: files with checksums, hooks and MCP servers."""
-    manifest: dict[str, Any] = {"files": {}, "hooks": [], "own_hooks": [], "mcp": {}, "claude_md_section": ""}
+    manifest: dict[str, Any] = {"files": {}, "hooks": [], "mcp": {}, "claude_md_section": ""}
     path = target / MANIFEST
     if path.exists():
         manifest.update(json.loads(path.read_text()))
@@ -284,28 +284,24 @@ def _hook_commands(entries: list[dict[str, Any]]) -> list[str]:
     return [h.get("command", "") for entry in entries for h in entry.get("hooks", [])]
 
 
-def _registrations(hooks: dict[str, Any]) -> list[list[str]]:
-    """Every registered hook as [event, matcher, command]."""
+def _registrations(hooks: dict[str, Any]) -> list[list[Any]]:
+    """Every registered hook as [event, matcher, hook]."""
     return [
-        [event, e.get("matcher", ""), c]
+        [event, entry.get("matcher", ""), hook]
         for event, entries in hooks.items()
-        for e in entries
-        for c in _hook_commands([e])
+        for entry in entries
+        for hook in entry.get("hooks", [])
     ]
 
 
 def _without_hooks(settings: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
-    """The same settings without the hooks that the installer added."""
+    """The same settings without the hooks that the installer added and nobody changed since."""
     hooks: dict[str, Any] = {}
     for event, entries in settings.get("hooks", {}).items():
         kept = []
         for entry in entries:
-            left = [
-                h
-                for h in entry.get("hooks", [])
-                if h.get("command") not in manifest["hooks"]
-                or [event, entry.get("matcher", ""), h["command"]] in manifest["own_hooks"]
-            ]
+            matcher = entry.get("matcher", "")
+            left = [h for h in entry.get("hooks", []) if [event, matcher, h] not in manifest["hooks"]]
             if left or not entry.get("hooks"):
                 kept.append({**entry, "hooks": left})
         if kept:
@@ -320,7 +316,8 @@ def install_hooks(target: Path, manifest: dict[str, Any]) -> None:
     ours = json.loads(text.replace("${CLAUDE_PLUGIN_ROOT}", "$CLAUDE_PROJECT_DIR"))["hooks"]
     path = target / SETTINGS
     settings = _without_hooks(_read_json(path), manifest)
-    existing = _registrations(settings.get("hooks", {}))
+    # Registrations that are there already stay the user's, also when they run the same script.
+    existing = [[event, matcher, h.get("command")] for event, matcher, h in _registrations(settings.get("hooks", {}))]
     added: dict[str, Any] = {}
     for event, entries in ours.items():
         for entry in entries:
@@ -330,9 +327,7 @@ def install_hooks(target: Path, manifest: dict[str, Any]) -> None:
     for event, entries in added.items():
         settings.setdefault("hooks", {}).setdefault(event, []).extend(entries)
     _write_json(path, settings)
-    manifest["hooks"] = [command for _, _, command in _registrations(added)]
-    # Registrations that were there before stay the user's, also when they run the same script.
-    manifest["own_hooks"] = [r for r in existing if r[2] in manifest["hooks"]]
+    manifest["hooks"] = _registrations(added)
     log(f"{SETTINGS}: {len(_registrations(ours))} hooks registered", "ok")
 
 
@@ -503,7 +498,7 @@ def cmd_status(args: argparse.Namespace) -> None:
     registered = [
         c for entries in _read_json(target / SETTINGS).get("hooks", {}).values() for c in _hook_commands(entries)
     ]
-    hooks = sum(c in registered for c in manifest["hooks"])
+    hooks = sum(hook["command"] in registered for _, _, hook in manifest["hooks"])
     servers = [n for n in manifest["mcp"] if n in _read_json(target / MCP_FILE).get("mcpServers", {})]
     claude_md = target / "CLAUDE.md"
     section = claude_md.exists() and any(
@@ -542,6 +537,10 @@ def cmd_uninstall(args: argparse.Namespace) -> None:
     if manifest["hooks"] and settings:
         _write_or_remove(target, SETTINGS, _without_hooks(settings, manifest))
         log(f"{SETTINGS}: hooks removed", "ok")
+        scripts = {hook["command"] for _, _, hook in manifest["hooks"]}
+        for event, _, hook in _registrations(_read_json(target / SETTINGS).get("hooks", {})):
+            if hook.get("command") in scripts:
+                log(f"{SETTINGS}: a {event} hook that you set up still runs {hook['command']}", "err")
     if manifest["mcp"] and config:
         servers = {n: e for n, e in config.get("mcpServers", {}).items() if manifest["mcp"].get(n) != e}
         rest = {k: v for k, v in config.items() if k != "mcpServers"}

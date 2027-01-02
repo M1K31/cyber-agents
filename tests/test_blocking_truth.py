@@ -143,6 +143,36 @@ def test_an_approval_enforces_a_block_that_was_only_recorded(db, router, monkeyp
     assert [b.router_name for b in db.get_blocked_ips()] == ["192.0.2.1"]
 
 
+@pytest.mark.parametrize("same_threat", [True, False])
+@pytest.mark.parametrize("approved_first", [True, False])
+@pytest.mark.parametrize("restart", [True, False])
+def test_an_approved_block_outlives_a_provisional_one(db, router, monkeypatch, same_threat, approved_first, restart):
+    pipeline = ResponsePipeline(db=db, router_host="192.0.2.1")
+    wanted = add_threat(db)
+    monkeypatch.setattr(pipeline, "_decide", decide("require_approval"))
+    asyncio.run(pipeline.block_threat(wanted))
+    (approval,) = db.get_pending_approvals()
+    pipeline.approval_manager.approve(approval.id)
+    provisional = wanted if same_threat else add_threat(db)
+
+    def approve():
+        assert asyncio.run(pipeline.carry_out(approval.id)) == "blocked"
+
+    def block_for_a_while():
+        monkeypatch.setattr(pipeline, "_decide", decide("allow_and_notify", async_approval=True))
+        assert asyncio.run(pipeline.block_threat(provisional)) == "blocked"
+
+    for step in (approve, block_for_a_while) if approved_first else (block_for_a_while, approve):
+        step()
+    if restart:
+        pipeline = ResponsePipeline(db=db, router_host="192.0.2.1")
+    pipeline._revert_provisional_containment({"revert_plan": {"unblock_ip": IP, "threat_id": provisional}})
+    asyncio.run(pipeline._retry_pending_reverts())
+    assert router.rules == {IP}
+    assert [b.blocked_by for b in db.get_blocked_ips()] == ["approval"]
+    assert db.get_threat(wanted).status == ThreatStatus.blocked
+
+
 def test_a_freeze_stops_rules_from_being_restored(db, router, monkeypatch):
     pipeline = ResponsePipeline(db=db, router_host="192.0.2.1")
     for ip in (IP, "203.0.113.9"):
