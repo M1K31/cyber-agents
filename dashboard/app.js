@@ -80,7 +80,7 @@ var ESCALATION_NAMES = {
     '0': 'Monitoring',
     '1': 'Warning',
     '2': 'Aggressive',
-    '2.5': 'Critical',
+    '2.5': 'Profiled',
     '3': 'Maximum'
 };
 
@@ -93,7 +93,7 @@ function escalationBadge(level) {
     else if (lvl >= 2.5) cls = 'level-25';
     else if (lvl >= 2) cls = 'level-2';
     else if (lvl >= 1) cls = 'level-1';
-    return el('span', { className: 'badge ' + cls, textContent: name + ' (' + lvl + ')' });
+    return el('span', { className: 'badge ' + cls, textContent: name });
 }
 
 function emptyRow(colspan, message) {
@@ -104,9 +104,15 @@ function emptyRow(colspan, message) {
 
 function showToast(message, type) {
     type = type || 'success';
-    var container = document.getElementById('toast-container');
-    var toast = el('div', { className: 'toast ' + type, textContent: message });
-    container.appendChild(toast);
+    // Both regions are on the page from the start, so screen readers announce what is added.
+    var region = document.getElementById(type === 'error' ? 'toast-alerts' : 'toast-status');
+    var toast = el('div', { className: 'toast ' + type }, [el('span', { textContent: message })]);
+    region.appendChild(toast);
+    if (type !== 'success') {
+        // Something went wrong or is unfinished: it stays until it is dismissed.
+        toast.appendChild(el('button', { className: 'toast-close', type: 'button', 'aria-label': 'Dismiss', textContent: '\u00d7', onClick: function() { toast.remove(); } }));
+        return;
+    }
     setTimeout(function() {
         toast.style.opacity = '0';
         toast.style.transition = 'opacity 0.3s';
@@ -175,16 +181,39 @@ async function apiPost(path, body) {
 
 // ── Connection Status ──
 
-function setConnected(connected) {
-    var dot = document.getElementById('status-indicator');
-    var text = document.getElementById('status-text');
-    if (connected) {
-        dot.className = 'status-dot connected';
-        text.textContent = 'Connected';
-    } else {
-        dot.className = 'status-dot disconnected';
-        text.textContent = 'Disconnected';
+function setConnection(state) {
+    var names = { connected: 'Connected', partial: 'Some data is missing', disconnected: 'Disconnected' };
+    document.getElementById('status-indicator').className = 'status-dot ' + state;
+    document.getElementById('status-text').textContent = names[state];
+}
+
+// Rebuilding a table removes the element that has the keyboard focus. Give the
+// focus to its replacement, so a poll does not send the user back to the top.
+// Labels can repeat, because one address can have several threats. Keys cannot.
+function keepFocus(render) {
+    var before = document.activeElement;
+    var key = before && before.getAttribute('data-key');
+    render();
+    if (key && !before.isConnected) {
+        var again = document.querySelector('[data-key="' + CSS.escape(key) + '"]');
+        if (again) again.focus({ preventScroll: true });
     }
+}
+
+// On a phone each row is shown as a card, with the column name beside each value.
+function labelCells(table) {
+    var names = Array.prototype.map.call(table.querySelectorAll('thead th'), function(th) { return th.textContent; });
+    // Shown as blocks, tables lose their meaning for screen readers unless it is spelled out.
+    table.setAttribute('role', 'table');
+    table.querySelectorAll('thead, tbody').forEach(function(part) { part.setAttribute('role', 'rowgroup'); });
+    table.querySelectorAll('tr').forEach(function(row) { row.setAttribute('role', 'row'); });
+    table.querySelectorAll('th').forEach(function(cell) { cell.setAttribute('role', 'columnheader'); });
+    table.querySelectorAll('tbody tr').forEach(function(row) {
+        Array.prototype.forEach.call(row.children, function(cell, i) {
+            cell.setAttribute('role', 'cell');
+            if (!cell.classList.contains('empty-state')) cell.dataset.label = names[i];
+        });
+    });
 }
 
 // ── Renderers ──
@@ -231,30 +260,41 @@ function routerLogStatus(logs) {
     return parts.join(' ');
 }
 
-function renderThreats(threats, logs) {
+// What the last successful status request said about router logs. Null until there was one.
+var routerLogs = null;
+
+function renderRouterLogs(logs) {
+    routerLogs = logs;
     document.getElementById('router-log-status').textContent = routerLogStatus(logs);
+}
+
+function emptyThreatsText() {
+    if (!routerLogs) return 'No threats recorded. Whether router logs arrive is not known yet';
+    return routerLogs.last_received_at ? 'No threats detected' : 'No router logs received yet, so nothing has been checked';
+}
+
+function renderThreats(threats) {
     var tbody = document.querySelector('#threats-table tbody');
     clearChildren(tbody);
     if (!threats || threats.length === 0) {
-        tbody.appendChild(emptyRow(8, logs.last_received_at ? 'No threats detected' : 'No router logs received yet, so nothing has been checked'));
+        tbody.appendChild(emptyRow(7, emptyThreatsText()));
         return;
     }
     threats.forEach(function(t) {
         var actionCells = [];
         if (t.status === 'open') {
             var tIp = t.source_ip ? String(t.source_ip) : ('threat #' + t.id);
-            actionCells.push(el('button', { className: 'btn btn-block', textContent: 'Block', 'aria-label': 'Block ' + tIp, onClick: function() { actionBlock(t.id, t.source_ip); } }));
-            actionCells.push(el('button', { className: 'btn btn-resolve', textContent: 'Resolve', 'aria-label': 'Resolve threat from ' + tIp, onClick: function() { actionResolve(t.id, t.source_ip); } }));
+            actionCells.push(el('button', { className: 'btn btn-block', textContent: 'Block', 'aria-label': 'Block ' + tIp, 'data-key': 'block-' + t.id, onClick: function() { actionBlock(t.id, t.source_ip); } }));
+            actionCells.push(el('button', { className: 'btn btn-resolve', textContent: 'Resolve', 'aria-label': 'Resolve threat from ' + tIp, 'data-key': 'resolve-' + t.id, onClick: function() { actionResolve(t.id, t.source_ip); } }));
         }
         var row = el('tr', null, [
             el('td', { textContent: String(t.source_ip || '') }),
             el('td', { textContent: String(t.threat_type || '') + (t.home_device && t.status === 'open' ? ' (home device: not blocked automatically)' : '') }),
             el('td', null, [severityBadge(t.severity)]),
-            el('td', { textContent: String(t.count != null ? t.count : '') }),
-            el('td', { textContent: timeAgo(t.first_seen), title: String(t.first_seen || '') }),
-            el('td', { textContent: timeAgo(t.last_seen), title: String(t.last_seen || '') }),
+            el('td', { textContent: String(t.router_name || '') }),
+            el('td', { textContent: timeAgo(t.timestamp), title: String(t.timestamp || '') }),
             el('td', { className: statusClass(t.status), textContent: (t.status || '').toUpperCase() }),
-            el('td', null, actionCells)
+            el('td', { className: 'actions' }, actionCells)
         ]);
         tbody.appendChild(row);
     });
@@ -273,7 +313,7 @@ function renderBlocked(blocked) {
             el('td', { textContent: b.enforced === false ? 'Recorded, not blocked (no router)' : String(b.router || '') }),
             el('td', { textContent: timeAgo(b.blocked_at), title: String(b.blocked_at || '') }),
             el('td', { textContent: String(b.blocked_by || '') }),
-            el('td', null, [el('button', { className: 'btn btn-unblock', textContent: 'Unblock', 'aria-label': 'Unblock ' + (b.ip ? String(b.ip) : ('block #' + b.id)), onClick: function() { actionUnblock(b.id, b.ip); } })])
+            el('td', { className: 'actions' }, [el('button', { className: 'btn btn-unblock', textContent: 'Unblock', 'aria-label': 'Unblock ' + (b.ip ? String(b.ip) : ('block #' + b.id)), 'data-key': 'unblock-' + b.id, onClick: function() { actionUnblock(b.id, b.ip); } })])
         ]);
         tbody.appendChild(row);
     });
@@ -363,8 +403,8 @@ function renderApprovals(approvals) {
             el('div', { className: 'approval-header' }, [
                 el('span', { className: 'approval-checkpoint', textContent: String(a.checkpoint || '') }),
                 el('div', { className: 'approval-actions' }, [
-                    el('button', { className: 'btn btn-approve', textContent: 'Proceed', 'aria-label': 'Proceed with ' + apLabel, onClick: function() { actionApprove(a.id, apLabel); } }),
-                    el('button', { className: 'btn btn-deny', textContent: 'Stop', 'aria-label': 'Stop ' + apLabel, onClick: function() { actionDeny(a.id, apLabel); } })
+                    el('button', { className: 'btn btn-approve', textContent: 'Approve', 'aria-label': 'Approve ' + apLabel, 'data-key': 'approve-' + a.id, onClick: function() { actionApprove(a.id, apLabel); } }),
+                    el('button', { className: 'btn btn-deny', textContent: 'Deny', 'aria-label': 'Deny ' + apLabel, 'data-key': 'deny-' + a.id, onClick: function() { actionDeny(a.id, apLabel); } })
                 ])
             ]),
             el('dl', { className: 'approval-summary' }, summaryItems)
@@ -493,7 +533,7 @@ async function actionApprove(id, label) {
     var ok = await uiConfirm({
         title: 'Approve this action?',
         body: 'Approve ' + who + '? The pending containment action will proceed.',
-        confirmLabel: 'Proceed',
+        confirmLabel: 'Approve',
         busyLabel: 'Approving…',
         danger: false,
         onConfirm: async function () {
@@ -515,7 +555,7 @@ async function actionDeny(id, label) {
     var ok = await uiConfirm({
         title: 'Deny this action?',
         body: 'Deny ' + who + '? The pending action will be stopped and not carried out.',
-        confirmLabel: 'Stop',
+        confirmLabel: 'Deny',
         busyLabel: 'Denying…',
         danger: true,
         onConfirm: async function () {
@@ -715,6 +755,8 @@ function showEnrollSecret(secret) {
         return;
     }
     code.textContent = secret;
+    document.getElementById('totp-enroll-link').href =
+        'otpauth://totp/' + encodeURIComponent('Cyber Agents:admin') + '?secret=' + encodeURIComponent(secret) + '&issuer=' + encodeURIComponent('Cyber Agents');
     panel.hidden = false;
     code.focus();
 }
@@ -723,12 +765,21 @@ function dismissEnrollSecret() {
     var panel = document.getElementById('totp-enroll-panel');
     var code = document.getElementById('totp-enroll-secret');
     if (code) code.textContent = '';
+    document.getElementById('totp-enroll-link').removeAttribute('href');
     if (panel) panel.hidden = true;
 }
 
 function initEnrollPanel() {
     var done = document.getElementById('btn-totp-enroll-done');
     if (done) done.addEventListener('click', dismissEnrollSecret);
+    document.getElementById('btn-totp-copy').addEventListener('click', async function() {
+        try {
+            await navigator.clipboard.writeText(document.getElementById('totp-enroll-secret').textContent);
+            showToast('Secret copied. Clear your clipboard when you are done.');
+        } catch (_) {
+            showToast('Could not copy. Select the secret and copy it yourself.', 'error');
+        }
+    });
     // Do not leave the secret in a page that is being hidden or cached.
     window.addEventListener('pagehide', dismissEnrollSecret);
 }
@@ -737,36 +788,34 @@ function initEnrollPanel() {
 
 async function refreshAll() {
     var geoipChangesBefore = geoipChanges;
-    try {
-        var results = await Promise.all([
-            apiGet('/api/status'),
-            apiGet('/api/threats'),
-            apiGet('/api/blocked'),
-            apiGet('/api/profiles'),
-            apiGet('/api/honeypot/events'),
-            apiGet('/api/approvals'),
-            apiGet('/api/policy/state'),
-            apiGet('/api/settings/geoip')
-        ]);
+    var paths = ['status', 'threats', 'blocked', 'profiles', 'honeypot/events', 'approvals', 'policy/state', 'settings/geoip'];
+    var results = await Promise.allSettled(paths.map(function(path) { return apiGet('/api/' + path); }));
+    var failed = results.filter(function(r) { return r.status === 'rejected'; });
+    failed.forEach(function(r) { console.error('Poll error:', r.reason); });
 
-        setConnected(true);
-        renderStatus(results[0]);
-        renderThreats(results[1], results[0].router_logs);
-        renderBlocked(results[2]);
-        if (geoipChanges === geoipChangesBefore) renderGeoipSetting(results[7]);
-        renderProfiles(results[3]);
-        renderHoneypot(results[4]);
-        renderApprovals(results[5]);
+    setConnection(failed.length === 0 ? 'connected' : failed.length < paths.length ? 'partial' : 'disconnected');
+    if (failed.length === paths.length) return;
 
+    // One failed request leaves its own part as it was; the others still update.
+    function show(index, render) {
+        if (results[index].status === 'fulfilled') render(results[index].value);
+    }
+    keepFocus(function() {
+        show(0, function(status) { renderStatus(status); renderRouterLogs(status.router_logs); });
+        show(1, renderThreats);
+        show(2, renderBlocked);
+        if (geoipChanges === geoipChangesBefore) show(7, renderGeoipSetting);
+        show(3, renderProfiles);
+        show(4, renderHoneypot);
+        show(5, renderApprovals);
+        document.querySelectorAll('table').forEach(labelCells);
+    });
+    show(6, function(state) {
         var bar = document.getElementById('policy-bar');
-        if (bar && results[6]) {
-            bar.policyState = results[6];
-        }
-
+        if (bar && state) bar.policyState = state;
+    });
+    if (failed.length === 0) {
         document.getElementById('last-update').textContent = 'Last update: ' + new Date().toLocaleTimeString();
-    } catch (err) {
-        setConnected(false);
-        console.error('Poll error:', err);
     }
 }
 

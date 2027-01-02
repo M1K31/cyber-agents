@@ -4,25 +4,34 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AegisSIEM Security Dashboard</title>
+    <script src="/dashboard/theme.js"></script>
     <link rel="stylesheet" href="/ui/ecosystem-theme.css">
     <link rel="stylesheet" href="/dashboard/style.css">
     <script src="/ui/ecosystem-ui-controls.js"></script>
 </head>
 <body>
+    <a class="skip-link" href="#main">Skip to content</a>
     <header>
         <div class="header-content">
             <h1>AegisSIEM Security Dashboard</h1>
-            <div class="system-status" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
-                <input id="totp-code" type="text" inputmode="numeric" maxlength="6" placeholder="6-digit TOTP" aria-label="6-digit TOTP step-up code" style="min-height:44px;padding:0 12px;border-radius:10px;border:1px solid rgba(128,128,128,0.35);background:transparent;color:inherit;font-size:14px;width:136px;">
-                <button id="btn-setup-totp" type="button" class="btn" style="min-height:44px;padding:0 14px;border-radius:10px;">Setup 2FA</button>
+            <div class="system-status">
+                <input id="totp-code" class="field" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="6-digit code" aria-label="6-digit code from your authenticator app">
+                <button id="btn-setup-totp" type="button" class="btn btn-plain">Setup 2FA</button>
+                <label class="visually-hidden" for="theme-select">Theme</label>
+                <select id="theme-select" class="field">
+                    <option value="system">System theme</option>
+                    <option value="light">Light</option>
+                    <option value="dark">Dark</option>
+                    <option value="contrast">High contrast</option>
+                </select>
                 <span id="status-indicator" class="status-dot disconnected"></span>
                 <span id="status-text">Disconnected</span>
             </div>
         </div>
     </header>
 
-    <main>
-        <section style="margin-bottom:16px;" aria-label="Ecosystem Policy Controls">
+    <main id="main" tabindex="-1">
+        <section aria-label="Ecosystem Policy Controls">
             <ecosystem-policy-bar id="policy-bar" view-mode="admin"></ecosystem-policy-bar>
             <ecosystem-override-modal id="override-modal"></ecosystem-override-modal>
             <!-- Revealed by app.js when /ui/ecosystem-ui-controls.js did not load, so a
@@ -34,10 +43,12 @@
 
         <!-- Stays on screen until the operator confirms: the secret is only ever
              returned once, so a missed toast would leave them unable to finish setup. -->
-        <section id="totp-enroll-panel" class="enroll-panel" role="alertdialog" aria-labelledby="totp-enroll-title" aria-describedby="totp-enroll-help" hidden>
+        <section id="totp-enroll-panel" class="enroll-panel" aria-labelledby="totp-enroll-title" aria-describedby="totp-enroll-help" hidden>
             <h2 id="totp-enroll-title">Two-factor secret</h2>
-            <p id="totp-enroll-help">Shown once. Add it to your authenticator now.</p>
+            <p id="totp-enroll-help">Shown once. Add it to your authenticator app now. On a phone, open it in the app. Otherwise copy it.</p>
             <code id="totp-enroll-secret" tabindex="0" aria-label="TOTP secret"></code>
+            <button id="btn-totp-copy" type="button" class="btn btn-plain">Copy</button>
+            <a id="totp-enroll-link" class="btn btn-plain">Open in app</a>
             <button id="btn-totp-enroll-done" type="button" class="btn btn-approve">I've saved it</button>
         </section>
 
@@ -75,20 +86,20 @@
             <p id="router-log-status" class="section-note">Checking for router logs...</p>
             <div class="table-wrapper">
                 <table id="threats-table">
+                    <caption class="visually-hidden">Threats</caption>
                     <thead>
                         <tr>
-                            <th>Source IP</th>
-                            <th>Threat Type</th>
-                            <th>Severity</th>
-                            <th>Count</th>
-                            <th>First Seen</th>
-                            <th>Last Seen</th>
-                            <th>Status</th>
-                            <th>Actions</th>
+                            <th scope="col">Source IP</th>
+                            <th scope="col">Threat Type</th>
+                            <th scope="col">Severity</th>
+                            <th scope="col">Router</th>
+                            <th scope="col">Detected</th>
+                            <th scope="col">Status</th>
+                            <th scope="col">Actions</th>
                         </tr>
                     </thead>
                     <tbody>
-                        <tr><td colspan="8" class="empty-state">Loading...</td></tr>
+                        <tr><td colspan="7" class="empty-state">Loading...</td></tr>
                     </tbody>
                 </table>
             </div>
@@ -99,13 +110,14 @@
             <h2>Blocked IPs</h2>
             <div class="table-wrapper">
                 <table id="blocked-table">
+                    <caption class="visually-hidden">Blocked IPs</caption>
                     <thead>
                         <tr>
-                            <th>IP Address</th>
-                            <th>Router</th>
-                            <th>Blocked At</th>
-                            <th>Blocked By</th>
-                            <th>Actions</th>
+                            <th scope="col">IP Address</th>
+                            <th scope="col">Router</th>
+                            <th scope="col">Blocked At</th>
+                            <th scope="col">Blocked By</th>
+                            <th scope="col">Actions</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -131,15 +143,16 @@
             </div>
             <div class="table-wrapper">
                 <table id="profiles-table">
+                    <caption class="visually-hidden">Attacker profiles</caption>
                     <thead>
                         <tr>
-                            <th>IP Address</th>
-                            <th>Escalation Level</th>
-                            <th>Total Attempts</th>
-                            <th>Country</th>
-                            <th>ASN Org</th>
-                            <th>Reverse DNS</th>
-                            <th>Last Seen</th>
+                            <th scope="col">IP Address</th>
+                            <th scope="col">Escalation Level</th>
+                            <th scope="col">Total Attempts</th>
+                            <th scope="col">Country</th>
+                            <th scope="col">ASN Org</th>
+                            <th scope="col">Reverse DNS</th>
+                            <th scope="col">Last Seen</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -154,13 +167,14 @@
             <h2>Honeypot Events</h2>
             <div class="table-wrapper">
                 <table id="honeypot-table">
+                    <caption class="visually-hidden">Honeypot events</caption>
                     <thead>
                         <tr>
-                            <th>Timestamp</th>
-                            <th>Attacker IP</th>
-                            <th>Port</th>
-                            <th>Service</th>
-                            <th>Event Type</th>
+                            <th scope="col">Timestamp</th>
+                            <th scope="col">Attacker IP</th>
+                            <th scope="col">Port</th>
+                            <th scope="col">Service</th>
+                            <th scope="col">Event Type</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -183,7 +197,10 @@
         <p>AegisSIEM Daemon &mdash; <span id="last-update">Never</span></p>
     </footer>
 
-    <div id="toast-container"></div>
+    <div id="toast-container">
+        <div id="toast-status" role="status"></div>
+        <div id="toast-alerts" role="alert"></div>
+    </div>
 
     <script src="/dashboard/confirm.js"></script>
     <script src="/dashboard/app.js"></script>
