@@ -189,12 +189,13 @@ function setConnection(state) {
 
 // Rebuilding a table removes the element that has the keyboard focus. Give the
 // focus to its replacement, so a poll does not send the user back to the top.
+// Labels can repeat, because one address can have several threats. Keys cannot.
 function keepFocus(render) {
     var before = document.activeElement;
-    var label = before && before.getAttribute('aria-label');
+    var key = before && before.getAttribute('data-key');
     render();
-    if (label && !before.isConnected) {
-        var again = document.querySelector('[aria-label="' + CSS.escape(label) + '"]');
+    if (key && !before.isConnected) {
+        var again = document.querySelector('[data-key="' + CSS.escape(key) + '"]');
         if (again) again.focus({ preventScroll: true });
     }
 }
@@ -259,20 +260,32 @@ function routerLogStatus(logs) {
     return parts.join(' ');
 }
 
-function renderThreats(threats, logs) {
+// What the last successful status request said about router logs. Null until there was one.
+var routerLogs = null;
+
+function renderRouterLogs(logs) {
+    routerLogs = logs;
     document.getElementById('router-log-status').textContent = routerLogStatus(logs);
+}
+
+function emptyThreatsText() {
+    if (!routerLogs) return 'No threats recorded. Whether router logs arrive is not known yet';
+    return routerLogs.last_received_at ? 'No threats detected' : 'No router logs received yet, so nothing has been checked';
+}
+
+function renderThreats(threats) {
     var tbody = document.querySelector('#threats-table tbody');
     clearChildren(tbody);
     if (!threats || threats.length === 0) {
-        tbody.appendChild(emptyRow(7, logs.last_received_at ? 'No threats detected' : 'No router logs received yet, so nothing has been checked'));
+        tbody.appendChild(emptyRow(7, emptyThreatsText()));
         return;
     }
     threats.forEach(function(t) {
         var actionCells = [];
         if (t.status === 'open') {
             var tIp = t.source_ip ? String(t.source_ip) : ('threat #' + t.id);
-            actionCells.push(el('button', { className: 'btn btn-block', textContent: 'Block', 'aria-label': 'Block ' + tIp, onClick: function() { actionBlock(t.id, t.source_ip); } }));
-            actionCells.push(el('button', { className: 'btn btn-resolve', textContent: 'Resolve', 'aria-label': 'Resolve threat from ' + tIp, onClick: function() { actionResolve(t.id, t.source_ip); } }));
+            actionCells.push(el('button', { className: 'btn btn-block', textContent: 'Block', 'aria-label': 'Block ' + tIp, 'data-key': 'block-' + t.id, onClick: function() { actionBlock(t.id, t.source_ip); } }));
+            actionCells.push(el('button', { className: 'btn btn-resolve', textContent: 'Resolve', 'aria-label': 'Resolve threat from ' + tIp, 'data-key': 'resolve-' + t.id, onClick: function() { actionResolve(t.id, t.source_ip); } }));
         }
         var row = el('tr', null, [
             el('td', { textContent: String(t.source_ip || '') }),
@@ -300,7 +313,7 @@ function renderBlocked(blocked) {
             el('td', { textContent: b.enforced === false ? 'Recorded, not blocked (no router)' : String(b.router || '') }),
             el('td', { textContent: timeAgo(b.blocked_at), title: String(b.blocked_at || '') }),
             el('td', { textContent: String(b.blocked_by || '') }),
-            el('td', { className: 'actions' }, [el('button', { className: 'btn btn-unblock', textContent: 'Unblock', 'aria-label': 'Unblock ' + (b.ip ? String(b.ip) : ('block #' + b.id)), onClick: function() { actionUnblock(b.id, b.ip); } })])
+            el('td', { className: 'actions' }, [el('button', { className: 'btn btn-unblock', textContent: 'Unblock', 'aria-label': 'Unblock ' + (b.ip ? String(b.ip) : ('block #' + b.id)), 'data-key': 'unblock-' + b.id, onClick: function() { actionUnblock(b.id, b.ip); } })])
         ]);
         tbody.appendChild(row);
     });
@@ -390,8 +403,8 @@ function renderApprovals(approvals) {
             el('div', { className: 'approval-header' }, [
                 el('span', { className: 'approval-checkpoint', textContent: String(a.checkpoint || '') }),
                 el('div', { className: 'approval-actions' }, [
-                    el('button', { className: 'btn btn-approve', textContent: 'Approve', 'aria-label': 'Approve ' + apLabel, onClick: function() { actionApprove(a.id, apLabel); } }),
-                    el('button', { className: 'btn btn-deny', textContent: 'Deny', 'aria-label': 'Deny ' + apLabel, onClick: function() { actionDeny(a.id, apLabel); } })
+                    el('button', { className: 'btn btn-approve', textContent: 'Approve', 'aria-label': 'Approve ' + apLabel, 'data-key': 'approve-' + a.id, onClick: function() { actionApprove(a.id, apLabel); } }),
+                    el('button', { className: 'btn btn-deny', textContent: 'Deny', 'aria-label': 'Deny ' + apLabel, 'data-key': 'deny-' + a.id, onClick: function() { actionDeny(a.id, apLabel); } })
                 ])
             ]),
             el('dl', { className: 'approval-summary' }, summaryItems)
@@ -788,10 +801,8 @@ async function refreshAll() {
         if (results[index].status === 'fulfilled') render(results[index].value);
     }
     keepFocus(function() {
-        show(0, renderStatus);
-        if (results[0].status === 'fulfilled') {
-            show(1, function(threats) { renderThreats(threats, results[0].value.router_logs); });
-        }
+        show(0, function(status) { renderStatus(status); renderRouterLogs(status.router_logs); });
+        show(1, renderThreats);
         show(2, renderBlocked);
         if (geoipChanges === geoipChangesBefore) show(7, renderGeoipSetting);
         show(3, renderProfiles);
