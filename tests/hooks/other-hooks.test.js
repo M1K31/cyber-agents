@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const test = require('node:test');
 
 const HOOKS = path.resolve(__dirname, '../../scripts/hooks');
@@ -47,6 +47,28 @@ test('a credential in the answer is reported without repeating it', async () => 
   assert.match(JSON.parse(result.stdout).systemMessage, /Possible credentials/);
   assert.ok(!result.stdout.includes(key) && !log.includes(key));
   assert.equal(fs.statSync(path.join(dir, 'vault/sanitization-log.json')).mode & 0o777, 0o600);
+});
+
+test('a link in the vault is not followed, and the warning still appears', async () => {
+  const dir = project();
+  const outside = path.join(dir, 'outside.json');
+  fs.writeFileSync(outside, '[]', { mode: 0o644 });
+  fs.symlinkSync(outside, path.join(dir, 'vault/sanitization-log.json'));
+  const answer = { last_assistant_message: `the key is AKIA${'ABCDEFGHIJKLMNOP'}` };
+  const result = await run('post-session-sanitize.js', answer, { CLAUDE_PROJECT_DIR: dir });
+  assert.match(JSON.parse(result.stdout).systemMessage, /Possible credentials/);
+  assert.equal(fs.readFileSync(outside, 'utf8'), '[]');
+  assert.equal(fs.statSync(outside).mode & 0o777, 0o644);
+});
+
+test('a vault that is a link is not used', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hooks-'));
+  const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'elsewhere-'));
+  fs.symlinkSync(elsewhere, path.join(dir, 'vault'));
+  const script = `process.stdout.write(require(${JSON.stringify(path.join(HOOKS, 'lib/project-dir'))}).vaultDir())`;
+  const { CYBER_AGENTS_ROOT, ...env } = process.env;
+  const result = spawnSync('node', ['-e', script], { env: { ...env, CLAUDE_PROJECT_DIR: dir }, encoding: 'utf-8' });
+  assert.equal(result.stdout, path.resolve(HOOKS, '../../vault'));
 });
 
 test('an ordinary answer is silent', async () => {

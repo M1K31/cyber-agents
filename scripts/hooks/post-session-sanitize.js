@@ -276,11 +276,11 @@ async function main() {
   const { redactions } = sanitize(text);
   if (redactions.length === 0) return;
 
-  writeSanitizationLog(redactions, { patterns_available: CREDENTIAL_PATTERNS.length });
   const found = redactions.map((r) => `${r.pattern_name} (${r.count})`).join(', ');
   process.stdout.write(JSON.stringify({
     systemMessage: `Possible credentials in the last answer: ${found}. They are still in the saved session, so replace any that are real.`,
   }));
+  writeSanitizationLog(redactions, { patterns_available: CREDENTIAL_PATTERNS.length });
 }
 
 main().catch((err) => {

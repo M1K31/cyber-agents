@@ -51,19 +51,21 @@ const VALUE_FLAGS = {
     --exclude-ports --top-ports --port-ratio --max-rate --min-rate --max-retries --host-timeout --scan-delay --max-scan-delay
     --min-hostgroup --max-hostgroup --min-parallelism --max-parallelism --min-rtt-timeout --max-rtt-timeout --initial-rtt-timeout
     --dns-servers --source-port --data --data-string --data-length --ttl --mtu --spoof-mac --ip-options --stylesheet --datadir
-    --version-intensity --stats-every`),
+    --version-intensity --stats-every --scanflags`),
   masscan: list(`-p --ports --rate --max-rate --exclude --excludefile -oX -oG -oJ -oL -oB --output-filename --output-format -e
     --adapter --adapter-ip --adapter-port --adapter-mac --source-ip --source-port --router-mac --shard --seed --wait --retries --ttl
-    --http-user-agent`),
+    --http-user-agent --interface --top-ports --connection-timeout --hello --rotate --rotate-dir --rotate-size --pcap-payloads
+    --nmap-payloads --http-method --http-url --http-header --capture --nocapture`),
   rustscan: list('-p --ports -r --range -b --batch-size -t --timeout -u --ulimit --scripts --scan-order --tries -e --exclude-ports -x --exclude-addresses'),
   zmap: list(`-p --target-port -o --output-file -r --rate -B --bandwidth -n --max-targets -N --max-results -t --max-runtime -c
     --cooldown-time -e --seed -b --blacklist-file --blocklist-file -i --interface -G --gateway-mac -S --source-ip -s --source-port
-    -M --probe-module -O --output-module -f --output-fields -T --sender-threads -P --probes`),
+    -M --probe-module -O --output-module -f --output-fields -T --sender-threads -P --probes -v --verbosity -l --log-file -L
+    --log-directory -m --metadata-file -u --status-updates-file`),
   naabu: list(`-p -port -tp -top-ports -ep -exclude-ports -pf -ports-file -rate -c -o -output -eh -exclude-hosts -ef -exclude-file
     -i -interface -r -resolvers -timeout -retries -s -scan-type -source-ip -nmap-cli`),
   nuclei: list(`-t -templates -w -workflows -tags -etags -itags -id -eid -et -it -s -severity -es -pt -ept -a -author -tc -o -output
     -H -header -V -var -rl -rate-limit -c -concurrency -bs -bulk-size -timeout -retries -r -resolvers -eh -exclude-hosts -srd
-    -store-resp-dir -me -je -jle -se`),
+    -store-resp-dir -me -je -jle -se -config -rc -report-config -json-export -jsonl-export -markdown-export -sarif-export`),
   nikto: list(`-p -port -o -output -F -Format -T -Tuning -C -Cgidirs -D -Display -e -evasion -id -timeout -useragent -vhost -root
     -maxtime -Pause -Plugins -until -mutate`),
   gobuster: list(`-w --wordlist -o --output -t --threads -x --extensions -s --status-codes -b --status-codes-blacklist -H --headers
@@ -89,11 +91,18 @@ const VALUE_FLAGS = {
   curl: list(`-A -b -c -C -d -D -e -E -F -H -m -o -Q -r -t -T -u -U -w -X -y -Y -z --user-agent --cookie --cookie-jar --continue-at
     --data --data-raw --data-binary --data-urlencode --json --dump-header --referer --cert --key --cacert --capath --form --header
     --max-time --connect-timeout --output --output-dir --range --upload-file --user --proxy-user --write-out --request --retry
-    --retry-delay --retry-max-time --limit-rate --max-redirs --max-filesize --ciphers --stderr --trace --trace-ascii`),
+    --retry-delay --retry-max-time --limit-rate --max-redirs --max-filesize --ciphers --stderr --trace --trace-ascii --trace-config
+    --interface --noproxy --local-port --tls-max --tls13-ciphers --curves --crlfile --pinnedpubkey --cert-type --key-type --pass
+    --form-string --url-query --request-target --variable --proto --proto-default --proto-redir --unix-socket --quote --time-cond
+    --speed-limit --speed-time --rate --parallel-max --oauth2-bearer --aws-sigv4 --netrc-file --etag-save --etag-compare
+    --expect100-timeout --keepalive-time --happy-eyeballs-timeout-ms --create-file-mode --mail-from --mail-rcpt --login-options`),
   wget: list(`-O -o -a -P -U -t -T -w -Q -e -A -R -D -I -X -l --output-document --output-file --append-output --directory-prefix
     --user-agent --tries --timeout --wait --quota --execute --accept --reject --domains --level --header --user --password
     --post-data --post-file --body-data --body-file --method --limit-rate --referer --load-cookies --save-cookies
-    --ca-certificate --certificate --private-key`),
+    --ca-certificate --ca-directory --certificate --certificate-type --private-key --private-key-type --secure-protocol --progress
+    --waitretry --read-timeout --connect-timeout --dns-timeout --max-redirect --cut-dirs --default-page --restrict-file-names
+    --include-directories --exclude-directories --accept-regex --reject-regex --regex-type --bind-address --prefer-family
+    --start-pos --rejected-log --http-user --http-password --local-encoding --remote-encoding --follow-tags --ignore-tags`),
 };
 
 /** Flags whose next word is a file with targets, for each tool that has one. */
@@ -111,6 +120,9 @@ const HIDDEN_TARGET_FLAGS = {
 /** Tools that take a bare number, such as 134744072, as an address. */
 const ADDRESS_SCANNERS = new Set(['nmap', 'masscan', 'zmap', 'naabu', 'rustscan']);
 
+/** Tools where "-sSLo file" means "-s -S -L -o file". */
+const JOINS_FLAGS = new Set(['curl', 'wget', 'nc', 'ncat', 'netcat', 'hydra']);
+
 const INFO_FLAGS = new Set(['-h', '--help', '-V', '--version', '-version', '--update-templates', '-update-templates', '-ut', '--script-updatedb', '--script-help']);
 
 const HOSTNAME = /^(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z][a-z0-9-]*[a-z0-9]$/i;
@@ -118,21 +130,27 @@ const URL_HOST = /^[a-z][a-z0-9+.-]*:\/\/(?:[^/?#@]*@)?(\[[^\]]+\]|[^/?#:]+)/i;
 const LABEL = /^[a-z][a-z0-9_-]*$/i;
 const FILE_LIKE = /\.(exe|dll|ps1|sh|py|rb|js|json|xml|txt|csv|md|log|conf|cfg|yar|yml|yaml|ini|bat|vbs|jar|zip|gz|tar|bin|raw|pcap|cap|html|nse|lst|dic|key|pem|nmap|gnmap)$/i;
 
-/** Split into simple commands, each a list of words without their quotes. */
+/** Split into simple commands, each a list of words without their quotes and without redirections. */
 function splitCommands(text) {
   const commands = [[]];
   const nested = [];
   let word = null;
   let quote = null;
-  const push = () => { if (word !== null) commands[commands.length - 1].push(word); word = null; };
-  const next = () => { push(); commands.push([]); };
+  let redirected = false; // the next word is the file of a redirection
+  const push = () => {
+    if (word === null) return;
+    if (!redirected) commands[commands.length - 1].push(word);
+    redirected = false;
+    word = null;
+  };
+  const next = () => { push(); redirected = false; commands.push([]); };
 
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
     if (ch === '\\' && quote !== "'") {
       if (text[i + 1] !== '\n') word = (word || '') + (text[i + 1] || '');
       i += 1;
-    } else if (quote !== "'" && (ch === '`' || (ch === '$' && text[i + 1] === '('))) {
+    } else if (quote !== "'" && (ch === '`' || (/[$<>]/.test(ch) && (ch === '$' || !quote) && text[i + 1] === '('))) {
       // A nested command: look inside it on its own, and keep a mark that cannot be read as a target.
       const close = ch === '`' ? text.indexOf('`', i + 1) : closingParen(text, i + 1);
       const end = close === -1 ? text.length : close;
@@ -148,6 +166,12 @@ function splitCommands(text) {
     } else if (ch === '#' && word === null) {
       const end = text.indexOf('\n', i);
       i = end === -1 ? text.length : end - 1;
+    } else if (ch === '<' || ch === '>' || (ch === '&' && text[i + 1] === '>')) {
+      // "2>&1", "&>file" and the like stay inside the command: words after them are arguments too.
+      if (/(?:^|[\s;|&()])\d+$/.test(text.slice(0, i))) word = null; // the 2 of "2>"
+      push();
+      i += text.slice(i).match(/^(?:&>>?|<<<|<<-?|<>|<&|>>|>\||>&|<|>)/)[0].length - 1;
+      redirected = true;
     } else if (';|&\n(){}'.includes(ch) && !(ch === '{' && text[i - 1] === '$') && !(ch === '}' && /\$\{\w*$/.test(word || ''))) {
       next();
     } else if (/\s/.test(ch)) push();
@@ -174,7 +198,7 @@ function expand(word, variables) {
 /** The host of a target that is a URL, or the target itself. */
 function hostOf(target) {
   const url = target.match(URL_HOST);
-  return url ? url[1].replace(/^\[|\]$/g, '') : target;
+  return (url ? url[1].replace(/^\[|\]$/g, '') : target).replace(/\.$/, ''); // "example.com." is example.com
 }
 
 /** A word as a target: a URL, an address, a range or a name. Null when it is none of them. */
@@ -190,6 +214,7 @@ function asTarget(word, { positional }) {
   }
   host = host.replace(/^\[([^\]]+)\](?::\d+)?$/, '$1').replace(/^([^:]+):\d+$/, '$1');
   if (toRange(host) || host.toLowerCase() === 'localhost') return host;
+  host = host.replace(/\.$/, '');
   if (!HOSTNAME.test(host)) return null;
   // "scan.txt" is a file, but "scanme.sh" as the target of a scanner is a host.
   if (FILE_LIKE.test(host) && (!positional || fs.existsSync(host))) return null;
@@ -201,11 +226,37 @@ function readList(file) {
   return lines.map((line) => asTarget(line, { positional: true }) || line);
 }
 
-function inspect(tool, args) {
+/** The same arguments with joined short flags written one by one. */
+function separate(args, takesValue) {
+  const result = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (!/^-[a-z]/i.test(arg)) {
+      result.push(arg);
+      if (arg.startsWith('--') && takesValue(arg) && i + 1 < args.length) result.push(args[i += 1]);
+      continue;
+    }
+    for (let at = 1; at < arg.length; at += 1) {
+      const flag = `-${arg[at]}`;
+      result.push(flag);
+      if (takesValue(flag)) {
+        if (at + 1 < arg.length) result.push(arg.slice(at + 1));
+        else if (i + 1 < args.length) result.push(args[i += 1]);
+        break;
+      }
+    }
+  }
+  return result;
+}
+
+function inspect(tool, words) {
   const call = { tool, everyday: EVERYDAY.includes(tool), interactive: INTERACTIVE.includes(tool), informational: false, targets: [], unreadable: null };
   const valueFlags = new Set(VALUE_FLAGS[tool]);
   const listFlags = LIST_FLAGS[tool] || [];
   const hidden = HIDDEN_TARGET_FLAGS[tool] || {};
+  const args = JOINS_FLAGS.has(tool) ? separate(words, (flag) => valueFlags.has(flag) || listFlags.includes(flag)) : words;
+  // Every loose word is an address or a URL for these tools, so none of them may be passed over.
+  const allTargets = ADDRESS_SCANNERS.has(tool) || call.everyday;
   const labels = [];
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
@@ -221,27 +272,29 @@ function inspect(tool, args) {
       } catch {
         call.unreadable = `the target list ${file || ''} cannot be read`;
       }
-    } else if (/^\d?[<>]/.test(arg)) {
-      if (/^\d?[<>]+$/.test(arg)) i += 1; // a redirection and its file
     } else if (valueFlags.has(flag)) {
       if (inline === undefined) i += 1;
     } else if (!arg.startsWith('-') || inline !== undefined) {
       const value = inline !== undefined ? inline : arg;
       if (/\$|`/.test(value)) { call.unreadable = `${value} is only known when the command runs`; continue; }
-      const positional = inline === undefined && !(args[i - 1] || '').startsWith('-');
+      const positional = inline === undefined;
       const pieces = toRange(value) || URL_HOST.test(value) ? [value] : value.split(',');
-      const targets = pieces.map((piece) => asTarget(piece, { positional })).filter(Boolean);
-      if (targets.length) call.targets.push(...targets);
-      else if (ADDRESS_SCANNERS.has(tool) && (/^[^/]+\.[^/]+\/\d{1,3}$/.test(value) || (positional && /^(0x[\da-f.x]+|[\d.]+)$/i.test(value)))) {
-        call.unreadable = `${value} is not an address that can be checked`;
-      } else if (!arg.startsWith('-') && LABEL.test(value)) labels.push(value);
+      for (const piece of pieces.filter(Boolean)) {
+        const target = asTarget(piece, { positional });
+        if (target) call.targets.push(target);
+        else if (positional && LABEL.test(piece)) labels.push(piece);
+        else if (allTargets && (positional || /^[^/]+\.[^/]+\/\d{1,3}$/.test(piece))) {
+          call.unreadable = `${piece} is not a target that can be checked`;
+        }
+      }
     }
   }
   call.informational = LOCAL_ONLY.includes(tool)
-    || (call.targets.length === 0 && !call.unreadable && args.some((arg) => INFO_FLAGS.has(arg)))
-    || (['nc', 'ncat', 'netcat'].includes(tool) && args.some((arg) => /^-[a-z]*l/i.test(arg)) && call.targets.length === 0);
-  // Short names such as SRV-WEB01 are hosts too. Look at them only when nothing better was found.
-  if (call.targets.length === 0 && !call.informational && !call.unreadable && !call.everyday) call.targets.push(...labels);
+    || (call.targets.length === 0 && !call.unreadable && words.some((arg) => INFO_FLAGS.has(arg)))
+    || (['nc', 'ncat', 'netcat'].includes(tool) && words.some((arg) => /^-[a-z]*l/i.test(arg)) && call.targets.length === 0);
+  // Short names such as SRV-WEB01 are hosts too. Other tools also take words such as "dir" or "smb",
+  // so there they count only when nothing better was found.
+  if (!call.informational && (allTargets || (call.targets.length === 0 && !call.unreadable))) call.targets.push(...labels);
   return call;
 }
 
@@ -269,7 +322,9 @@ function findToolCalls(text, depth = 0) {
     // For other programs the word may be plain text or code, so only a readable target counts.
     for (const word of words) {
       if (/\s/.test(word)) {
-        calls.push(...findToolCalls(word, depth + 1).filter((call) => RUNS_TEXT.has(leader) || call.targets.length > 0));
+        calls.push(...findToolCalls(word, depth + 1).filter((call) => (
+          RUNS_TEXT.has(leader) || call.targets.some((target) => !call.everyday || !LABEL.test(target))
+        )));
       }
     }
   }

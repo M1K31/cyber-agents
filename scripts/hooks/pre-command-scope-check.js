@@ -173,7 +173,8 @@ function urlAllowed(text, prefixes) {
     if (rule.protocol !== url.protocol || rule.port !== url.port) return false;
     if (rule.pathname === '/') return true;
     // The tool or the server may read these as another path than the one that is compared here.
-    if (/[{}[\]\\]|%2f|%5c|%25/i.test(text.slice(text.indexOf(host) + host.length))) return false;
+    const [, rawPath] = text.match(/^[^:]+:\/\/[^/?#]*([^?#]*)/);
+    if (/[{}[\]\\]|%2f|%5c|%25/i.test(rawPath)) return false;
     const folder = rule.pathname.endsWith('/') ? rule.pathname : `${rule.pathname}/`;
     return url.pathname === rule.pathname || url.pathname.startsWith(folder);
   });

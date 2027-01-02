@@ -79,6 +79,17 @@ for (const command of [
   'curl -L -o out.txt -H "Authorization: Bearer $TOKEN" https://web.target.example.com/',
   'sqlmap -u https://app.target.example.com/reports/?id=1 --batch --dbms mysql',
   'ffuf -w words.txt -u https://app.target.example.com/reports/FUZZ',
+  'nmap 10.0.0.5 2>&1 | tee out.txt',
+  'nmap 10.0.0.5 &>out.txt',
+  'nmap 10.0.0.5>out.txt 2>/dev/null',
+  'nmap web.target.example.com.',
+  'nmap --script-help vuln',
+  'curl --help all',
+  'curl -sSLo out.tar.gz https://web.target.example.com/out.tar.gz',
+  'curl -sXPOST -d a=b https://web.target.example.com/ > out.txt',
+  'wget -qO- https://web.target.example.com/',
+  'nc -zvw 3 10.0.0.5 80',
+  'curl "https://app.target.example.com/reports/?next=%2Fhome&filter[a]=b"',
 ]) test(`allows: ${command}`, () => assert.strictEqual(run(command, ACTIVE), 'silent'));
 
 for (const command of [
@@ -138,6 +149,24 @@ for (const command of [
   'curl https://app.target.example.com:8443/reports/',
   'curl app.target.example.com/admin',
   'curl https://user@app.target.example.com/admin',
+  'curl "https://app.target.example.com:x@app.target.example.com/reports/%2e%2e%2fadmin"',
+  'nmap -sV scanme.sh 10.0.0.5',
+  'nmap -sV 134744072 10.0.0.5',
+  'nmap router 10.0.0.5',
+  'nmap srv-gw 10.0.0.5',
+  'nmap evil.com. 10.0.0.5',
+  'nmap 10.0.0.5,router',
+  'nmap mail.target.example.com.',
+  'nmap b\u00fccher.example 10.0.0.5',
+  'nmap 10.0.0.5 2>&1 8.8.8.8',
+  'nmap 10.0.0.5 &>out.txt 8.8.8.8',
+  'nmap 8.8.8.8>out.txt 10.0.0.5',
+  'nmap 10.0.0.5 > out.txt 8.8.8.8',
+  'echo "a>"&nmap 8.8.8.8',
+  'nmap 10.0.0.5 > $(nmap 8.8.8.8)',
+  'nmap -iL <(echo 8.8.8.8)',
+  'curl evil.com. https://web.target.example.com/',
+  'curl srv-gw https://web.target.example.com/',
 ]) test(`refuses: ${command}`, () => assert.strictEqual(run(command, ACTIVE), 'deny'));
 
 test('asks before a tool that takes its targets later', () => {
@@ -148,6 +177,9 @@ for (const command of [
   'curl $URL',
   'curl "$(cat url.txt)"',
   'wget -i missing.txt',
+  'wget -qi missing.txt',
+  'curl 134744072 https://web.target.example.com/',
+  'curl b\u00fccher.example https://web.target.example.com/',
   'curl --resolve web.target.example.com:443:8.8.8.8 https://web.target.example.com/',
 ]) test(`asks: ${command}`, () => assert.strictEqual(run(command, ACTIVE), 'ask'));
 
